@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Capture a synchronous Qodo review to a file so the agent can read the full JSON.
+# Usage: qodo-capture <output.json> <qodo review args...>
+set -euo pipefail
+
+if [ "$#" -lt 2 ]; then
+    echo "usage: qodo-capture <output.json> <qodo review args...>" >&2
+    exit 2
+fi
+
+output=$1
+shift
+mkdir -p "$(dirname "$output")"
+qodo review "$@" > "$output"

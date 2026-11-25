@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Usage: install.sh [--prefix DIR] [--omp-agent-dir DIR] [--uninstall]
+set -euo pipefail
+
+clone="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+prefix="$HOME/.local"
+omp_agent_dir="${OMP_AGENT_DIR:-${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}}"
+standards_dir=""
+uninstall=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --prefix) prefix="${2:?--prefix needs a directory}"; shift 2 ;;
+        --omp-agent-dir) omp_agent_dir="${2:?--omp-agent-dir needs a directory}"; shift 2 ;;
+        --standards-dir) standards_dir="$(realpath -m -- "${2:?--standards-dir needs a directory}")"; shift 2 ;;
+        --uninstall) uninstall=1; shift ;;
+        -h|--help)
+            echo "Usage: install.sh [--prefix DIR] [--omp-agent-dir DIR] [--standards-dir DIR] [--uninstall]"
+            echo "  --prefix DIR         install bin/ralph into DIR/bin (default: ~/.local)"
+            echo "  --omp-agent-dir DIR  install commands/ralph.md into DIR/commands (default: ~/.omp/agent)"
+            echo "  --standards-dir DIR  fallback: symlink go-coding-standards and ginkgo-testing-standards from DIR into <omp-agent-dir>/skills (unnecessary when the infra-superpowers plugin is installed)"
+            exit 0 ;;
+        *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+link="$prefix/bin/ralph"
+target="$clone/bin/ralph"
+command_link="$omp_agent_dir/commands/ralph.md"
+command_target="$clone/commands/ralph.md"
+extension_link="$omp_agent_dir/extensions/phase1-max-thinking.js"
+extension_target="$clone/extensions/phase1-max-thinking.js"
+
+points_here() {
+    [ -L "$1" ] && [ "$(readlink -f "$1")" = "$(readlink -f "$2")" ]
+}
+
+remove_link() {
+    local l="$1" t="$2"
+    if points_here "$l" "$t"; then
+        rm "$l"
+        echo "Removed $l"
+    elif [ -e "$l" ] || [ -L "$l" ]; then
+        echo "ERROR: $l does not point into $clone; leaving it alone." >&2
+        return 1
+    else
+        echo "Nothing to remove at $l"
+    fi
+}
+
+install_link() {
+    local l="$1" t="$2"
+    if [ -e "$l" ] || [ -L "$l" ]; then
+        if points_here "$l" "$t"; then
+            echo "Already installed: $l -> $t"
+            return 0
+        fi
+        echo "ERROR: $l exists and is not a symlink into $clone. Remove it or choose another location." >&2
+        return 1
+    fi
+    mkdir -p "$(dirname "$l")"
+    ln -s "$t" "$l"
+    echo "Installed $l -> $t"
+}
+
+install_external_link() {
+    local l="$1" t="$2"
+    if [ -e "$l" ] || [ -L "$l" ]; then
+        if points_here "$l" "$t"; then
+            echo "Already installed: $l -> $t"
+            return 0
+        fi
+        echo "ERROR: $l exists and does not point to $t. Remove it or choose another location." >&2
+        return 1
+    fi
+    mkdir -p "$(dirname "$l")"
+    ln -s "$t" "$l"
+    echo "Installed $l -> $t"
+}
+
+remove_external_link() {
+    local l="$1" t="$2"
+    if points_here "$l" "$t"; then
+        rm "$l"
+        echo "Removed $l"
+    elif [ -e "$l" ] || [ -L "$l" ]; then
+        echo "ERROR: $l does not point to $t; leaving it alone." >&2
+        return 1
+    else
+        echo "Nothing to remove at $l"
+    fi
+}
+
+standards_skills=(go-coding-standards ginkgo-testing-standards)
+standards_target_dir="$omp_agent_dir/skills"
+
+install_standards() {
+    local skill
+    for skill in "${standards_skills[@]}"; do
+        if [ ! -f "$standards_dir/$skill/SKILL.md" ]; then
+            echo "ERROR: --standards-dir does not contain $skill/SKILL.md: $standards_dir" >&2
+            return 1
+        fi
+        install_external_link "$standards_target_dir/$skill" "$standards_dir/$skill"
+    done
+}
+
+remove_standards() {
+    local skill status=0
+    for skill in "${standards_skills[@]}"; do
+        remove_external_link "$standards_target_dir/$skill" "$standards_dir/$skill" || status=1
+    done
+    return "$status"
+}
+
+if [ "$uninstall" -eq 1 ]; then
+    status=0
+    remove_link "$link" "$target" || status=1
+    remove_link "$command_link" "$command_target" || status=1
+    remove_link "$extension_link" "$extension_target" || status=1
+    if [ -n "$standards_dir" ]; then
+        remove_standards || status=1
+    elif [ -e "$standards_target_dir/go-coding-standards" ] || [ -e "$standards_target_dir/ginkgo-testing-standards" ]; then
+        echo "NOTE: standards skills were left in $standards_target_dir; pass --standards-dir to remove them." >&2
+    fi
+    exit "$status"
+fi
+
+declare -A urls=(
+    [omp]="https://github.com/can1357/oh-my-pi"
+    [just]="https://github.com/casey/just#installation"
+    [jq]="https://jqlang.org/download/"
+    [git]="https://git-scm.com/downloads"
+    [qodo]="https://www.qodo.ai/"
+)
+missing=0
+for bin in omp just jq git qodo; do
+    if ! command -v "$bin" >/dev/null 2>&1; then
+        echo "MISSING: $bin — install from ${urls[$bin]}" >&2
+        missing=1
+    fi
+done
+if [ "$missing" -eq 1 ]; then
+    echo "ERROR: install the missing prerequisites, then rerun ./install.sh" >&2
+    exit 1
+fi
+
+install_link "$link" "$target"
+install_link "$command_link" "$command_target"
+install_link "$extension_link" "$extension_target"
+
+if [ -n "$standards_dir" ]; then
+    install_standards
+else
+    echo "Install the required skills with: omp plugin install infra-superpowers@konflux-infra-marketplace"
+fi
+
+case ":$PATH:" in
+    *":$prefix/bin:"*) ;;
+    *) echo "WARNING: $prefix/bin is not on PATH. Add it in your shell rc file." >&2 ;;
+esac
+echo "Use /ralph <spec.md> in omp, or run: ralph <spec.md>"

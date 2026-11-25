@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Thin wrapper: locate the install dir, absolutise paths, hand off to the justfile.
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: ralph <spec.md> [--from brainstorm|plan]
+       ralph prepare <spec.md>
+
+  <spec.md>   runs or resumes Ralph's Loop for the spec; its frontmatter 'repo:' names the target repo.
+
+  --from plan        skip phase 1 and require the reviewed spec written by the invoking session
+                     (the /ralph command does this after an interactive brainstorm)
+  prepare            render the phase 1 prompt and print the paths; creates no branch or state
+EOF
+}
+
+if [ "$#" -eq 0 ]; then
+    usage >&2
+    exit 2
+fi
+
+install_dir="$(dirname "$(dirname "$(readlink -f "$0")")")"
+if ! command -v just >/dev/null 2>&1; then
+    echo "ERROR: 'just' is not on PATH. Install it: https://github.com/casey/just#installation" >&2
+    exit 1
+fi
+
+case "$1" in
+    -h|--help) usage; exit 0 ;;
+    prepare)
+        [ "$#" -eq 2 ] || { usage >&2; exit 2; }
+        exec just --justfile "$install_dir/justfile" prepare "$(realpath -m -- "$2")"
+        ;;
+esac
+
+spec=""
+from="brainstorm"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --from)
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            from="$2"
+            shift 2
+            ;;
+        --from=*)
+            from="${1#--from=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            echo "ERROR: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            [ -z "$spec" ] || { echo "ERROR: more than one spec given" >&2; usage >&2; exit 2; }
+            spec="$1"
+            shift
+            ;;
+    esac
+done
+
+[ -n "$spec" ] || { usage >&2; exit 2; }
+case "$from" in
+    brainstorm|plan) ;;
+    *) echo "ERROR: unknown start phase '$from'. Allowed: brainstorm, plan" >&2; exit 2 ;;
+esac
+
+exec just --justfile "$install_dir/justfile" run "$(realpath -m -- "$spec")" "$from"
