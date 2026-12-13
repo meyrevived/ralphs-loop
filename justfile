@@ -160,7 +160,7 @@ run spec from="brainstorm":
         run_phase "$phase"
     done
     while true; do
-        for phase in execute verify qodo receive-review; do
+        for phase in execute verify fullreview qodo receive-review; do
             run_phase "$phase"
         done
         decision=$(grep -oE '\*\*Loop decision:\*\* *(STOP|CONTINUE)' "$(ralph_path review)" | tail -n 1 | grep -oE 'STOP|CONTINUE' || true)
@@ -325,7 +325,7 @@ verify:
     review=$(ralph_path review)
     exec_plan=$(ralph_path exec_plan)
     mkdir -p "$(dirname "$review")"
-    # Phases 6-8 append to the review file; a leftover from an earlier attempt would carry a stale loop decision
+    # Phases 6-9 append to the review file; a leftover from an earlier attempt would carry a stale loop decision
     if [ -f "$review" ]; then
         archive="$(ralph_get spec_dir)/archive"
         mkdir -p "$archive"
@@ -356,7 +356,29 @@ verify:
             "read,write,edit,bash,grep,glob" "$cfg"
     done
 
-# Phase 7: Qodo code review (repository support checked first)
+# Phase 7: Full review — ten persona subagents on the phase model, challenger last
+[private]
+[no-exit-message]
+fullreview:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "$RALPH_INSTALL_DIR/lib/agent.sh"
+    source "$RALPH_INSTALL_DIR/lib/fullreview.sh"
+    review=$(ralph_path review)
+    slots=$(ralph_path fullreview_slots)
+    mkdir -p "$(dirname "$review")"
+    # A rerun must not leave a second set of findings beside the failed attempt's
+    ralph_fullreview_drop_section "$review"
+    ralph_fullreview_allocate "$slots"
+    echo "=== Phase 7: full review, 10 personas ($(ralph_model fullreview)) ==="
+    cfg="$(ralph_get spec_dir)/omp/fullreview.yml"
+    ralph_write_fullreview_config "$cfg" "$(ralph_get test_cmd)"
+    rendered=$(FULLREVIEW_SLOTS="$(cat "$slots")" ralph_render 7-fullreview)
+    ralph_omp "$rendered" "$review" "$(ralph_model fullreview)" \
+        "read,write,edit,bash,grep,glob,task,wait" "$cfg"
+    ralph_fullreview_conclude "$slots" "$review"
+
+# Phase 8: Qodo code review (repository support checked first)
 [private]
 [no-exit-message]
 qodo:
@@ -369,7 +391,7 @@ qodo:
     qodo_error=$(ralph_path qodo_error)
     mkdir -p "$(dirname "$review")" "$(dirname "$qodo_error")"
     rm -f "$qodo_error"
-    echo "=== Phase 7: Qodo preflight and review ($(ralph_model qodo)) ==="
+    echo "=== Phase 8: Qodo preflight and review ($(ralph_model qodo)) ==="
     set +e
     ralph_qodo_preflight "$(ralph_get repo_dir)" "$(ralph_get base_commit)" "$preflight"
     preflight_rc=$?
@@ -379,7 +401,7 @@ qodo:
         echo "Qodo review skipped: repository '$locator' is not exposed to this account."
         {
             echo ""
-            echo "## Phase 7: Qodo review skipped"
+            echo "## Phase 8: Qodo review skipped"
             echo ""
             echo "Qodo does not expose \`$locator\` to this account, so no Qodo review was attempted."
             echo "Register the repository in Qodo or rerun with an account that can access it."
@@ -392,7 +414,7 @@ qodo:
     fi
     cfg="$(ralph_get spec_dir)/omp/qodo.yml"
     ralph_write_qodo_config "$cfg"
-    rendered=$(ralph_render 7-qodo-review)
+    rendered=$(ralph_render 8-qodo-review)
     ralph_omp "$rendered" "$review" "$(ralph_model qodo)" \
         "read,write,edit,bash,wait,grep,glob" "$cfg"
     if [ -s "$qodo_error" ]; then
@@ -400,16 +422,16 @@ qodo:
         exit 1
     fi
 
-# Phase 8: Validate review findings
+# Phase 9: Validate review findings
 [private]
 [no-exit-message]
 receive-review:
     #!/usr/bin/env bash
     set -euo pipefail
     source "$RALPH_INSTALL_DIR/lib/agent.sh"
-    rendered=$(ralph_render 8-receive-review)
+    rendered=$(ralph_render 9-receive-review)
     review=$(ralph_path review)
-    echo "=== Phase 8: validate review findings ($(ralph_model receive-review)) ==="
+    echo "=== Phase 9: validate review findings ($(ralph_model receive-review)) ==="
     cfg="$(ralph_get spec_dir)/omp/test-only.yml"
     ralph_write_test_config "$cfg" "$(ralph_get test_cmd)"
     RALPH_THINKING=auto ralph_omp "$rendered" "$review" "$(ralph_model receive-review)" \
@@ -419,14 +441,14 @@ receive-review:
         exit 1
     fi
 
-# Phase 9: Plan fixes from valid findings
+# Phase 10: Plan fixes from valid findings
 [private]
 [no-exit-message]
 fix-plan:
     #!/usr/bin/env bash
     set -euo pipefail
     source "$RALPH_INSTALL_DIR/lib/agent.sh"
-    rendered=$(ralph_render 9-plan-fixes)
-    echo "=== Phase 9: plan fixes ($(ralph_model fix-plan)) ==="
+    rendered=$(ralph_render 10-plan-fixes)
+    echo "=== Phase 10: plan fixes ($(ralph_model fix-plan)) ==="
     RALPH_THINKING=auto ralph_omp "$rendered" "$(ralph_path fix_plan)" "$(ralph_model fix-plan)" \
         "read,write,edit,grep,glob"

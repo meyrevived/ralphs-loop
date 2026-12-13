@@ -1,10 +1,10 @@
 # Ralph's Loop
 
-`/ralph <spec.md>` (or `ralph <spec.md>`) turns a spec into reviewed, tested code changes in a git repo. A deterministic shell state machine drives the loop; each phase is a headless omp session with a pinned model. Claude Opus 5 writes the implementation plan, GLM-5-3 executes, and Qodo reviews the result. Ralph never commits.
+`/ralph <spec.md>` (or `ralph <spec.md>`) turns a spec into reviewed, tested code changes in a git repo. A deterministic shell state machine drives the loop; each phase is a headless omp session with a pinned model. Claude Opus 5 writes the implementation plan, GLM-5-3 executes, and the result is reviewed twice: by ten persona subagents (the full review) and by Qodo. Ralph never commits.
 
 ## 1. What it does
 
-Nine phases. Every phase is a headless omp session with a pinned model; the shell state machine owns ordering, resume, locking, and the iteration limit.
+Ten phases. Every phase is a headless omp session with a pinned model; the shell state machine owns ordering, resume, locking, and the iteration limit.
 
 | #   | Phase          | Model                         | Output                                                        |
 | --- | -------------- | ----------------------------- | ------------------------------------------------------------- |
@@ -14,14 +14,15 @@ Nine phases. Every phase is a headless omp session with a pinned model; the shel
 | 4   | revise         | Inkling 2 Small               | `plan-revised.md` — merged, executor-ready tasks              |
 | 5   | execute        | GLM-5-3                       | code + tests in the repo; Report fields in the plan           |
 | 6   | verify         | Inkling 2 Small               | `iter-N/review.md` (per 3-task batch)                         |
-| 7   | qodo           | Inkling 2 Small               | appends Qodo findings to `review.md`; skipped if unsupported  |
-| 8   | receive-review | Inkling 2 Small               | verdicts + `**Loop decision:** STOP\|CONTINUE`                |
-| 9   | fix-plan       | Inkling 2 Small               | `iter-N/fix-plan.md` (next iteration's execution plan)        |
+| 7   | fullreview     | Inkling 2 Small + 10 subagents | appends the surviving full-review findings to `review.md`; per-persona files in `fullreview/` |
+| 8   | qodo           | Inkling 2 Small               | appends Qodo findings to `review.md`; skipped if unsupported  |
+| 9   | receive-review | Inkling 2 Small               | verdicts + `**Loop decision:** STOP\|CONTINUE`                |
+| 10  | fix-plan       | Inkling 2 Small               | `iter-N/fix-plan.md` (next iteration's execution plan)        |
 
 ```
-brainstorm → plan → plan-testing → revise → ┌─ execute → verify → qodo → receive-review ─┐
-                                             │                                            │
-                                             └── fix-plan ◄── CONTINUE       STOP ──► complete
+brainstorm → plan → plan-testing → revise → ┌─ execute → verify → fullreview → qodo → receive-review ─┐
+                                             │                                                         │
+                                             └── fix-plan ◄── CONTINUE                  STOP ──► complete
                                                    (iteration 9 + CONTINUE ──► halted)
 ```
 
@@ -41,9 +42,10 @@ Every phase prompt names the skills it must read under **Required skills** and s
 | 4 revise | `writing-plans`; `go-coding-standards` / `ginkgo-testing-standards` when applicable | complete code, new tests, `docs/superpowers/plans/` path, execution handoff |
 | 5 execute | `subagent-driven-development`, `test-driven-development`, `verification-before-completion`; `go-coding-standards` / `ginkgo-testing-standards` when applicable | RED-GREEN order, git worktrees, `.superpowers/` ledger and per-task reviewer subagents, asking a human, committing; one sequential implementer subagent per task, reviews deferred to phase 6 |
 | 6 verify | `verification-before-completion`, `requesting-code-review`, `test-driven-development/references/test-quality.md`; the Go/Ginkgo standards when applicable | fixing anything; this phase verifies and reports |
-| 7 qodo | `verification-before-completion`, `requesting-code-review` | fixing, claiming a clean review from incomplete coverage |
-| 8 receive-review | `receiving-code-review`, `test-driven-development/references/test-quality.md`; the Go/Ginkgo standards when applicable | implementing fixes, asking a human |
-| 9 fix-plan | `writing-plans`, `test-driven-development`; `go-coding-standards` / `ginkgo-testing-standards` when applicable | new test coverage, `docs/superpowers/plans/` path, execution handoff |
+| 7 fullreview | `verification-before-completion`, `requesting-code-review` | fixing, claiming a clean review from incomplete coverage |
+| 8 qodo | `verification-before-completion`, `requesting-code-review` | fixing, claiming a clean review from incomplete coverage |
+| 9 receive-review | `receiving-code-review`, `test-driven-development/references/test-quality.md`; the Go/Ginkgo standards when applicable | implementing fixes, asking a human |
+| 10 fix-plan | `writing-plans`, `test-driven-development`; `go-coding-standards` / `ginkgo-testing-standards` when applicable | new test coverage, `docs/superpowers/plans/` path, execution handoff |
 
 The plugin is installed in omp user scope as `infra-superpowers@konflux-infra-marketplace`:
 
@@ -59,10 +61,10 @@ Marketplace plugins under `~/.omp/plugins` load by default in every session, inc
 
 omp magic keywords are standalone lowercase prose words. They are turn-scoped, so a template gets one per file: placement inside the file does not narrow the effect, and a word inside backticks or a code block does not fire at all.
 
-- `ultrathink`: adds a hidden multi-step reasoning notice and, when thinking is `auto`, resolves the turn to the highest effort the model exposes (`max`, or the nearest level below it). Phases 2-4 and 6-9 run with `--thinking auto` so the keyword binds. Phase 1 runs with `auto` too, plus the `phase1-max-thinking` extension: `auto` re-resolves on every user turn, and a human answer carries no keyword, so the extension appends `ultrathink` to each phase-1 submission. Every turn then resolves to the model's ceiling while `auto` stays configured. `install.sh` links that extension into the agent directory, where omp discovers it in every session; it acts only on phase-1 prompts, never rewrites slash commands, and drops the phase-1 flag when `spec-reviewed.md` is written or `ralph ... --from plan` starts.
+- `ultrathink`: adds a hidden multi-step reasoning notice and, when thinking is `auto`, resolves the turn to the highest effort the model exposes (`max`, or the nearest level below it). Phases 2-4, 6, 9 and 10 run with `--thinking auto` so the keyword binds. Phase 1 runs with `auto` too, plus the `phase1-max-thinking` extension: `auto` re-resolves on every user turn, and a human answer carries no keyword, so the extension appends `ultrathink` to each phase-1 submission. Every turn then resolves to the model's ceiling while `auto` stays configured. `install.sh` links that extension into the agent directory, where omp discovers it in every session; it acts only on phase-1 prompts, never rewrites slash commands, and drops the phase-1 flag when `spec-reviewed.md` is written or `ralph ... --from plan` starts.
 - `workflowz`: adds the deterministic subagent contract, and omp injects its notice **only** when `eval` and `task` are enabled. `plan-testing` enables both: the repository audit fans out to one worker per implementation task and one per testing layer, and the parent remains the only writer of `plan-testing.md`.
 
-`execute` gets neither keyword. It dispatches one implementer subagent per task and never two at once, so `workflowz`'s parallel fan-out contract contradicts it. Extra reasoning budget works against literal compliance, and the subagent, not the parent, writes the code. Delegated work inherits the phase model but starts at the agent's own thinking level, so a worker is cheaper than its parent. `qodo` gets neither: the review must stay in the foreground turn of the session that started it, and a subagent would outlive the headless session that spawned it.
+`execute` gets neither keyword. It dispatches one implementer subagent per task and never two at once, so `workflowz`'s parallel fan-out contract contradicts it. Extra reasoning budget works against literal compliance, and the subagent, not the parent, writes the code. Delegated work inherits the phase model but starts at the agent's own thinking level, so a worker is cheaper than its parent. `qodo` gets neither: the review must stay in the foreground turn of the session that started it, and a subagent would outlive the headless session that spawned it. `fullreview` gets neither keyword either: its session only dispatches the ten reviewers and waits for them, so the reasoning happens in the subagents, and the session must not end its turn while they run.
 
 | Phase | `ultrathink` | `workflowz` | `--thinking` |
 | --- | --- | --- | --- |
@@ -72,9 +74,26 @@ omp magic keywords are standalone lowercase prose words. They are turn-scoped, s
 | 4 revise | yes | no | `auto` |
 | 5 execute | no | no | unset |
 | 6 verify | yes | no | `auto` |
-| 7 qodo | no | no | unset |
-| 8 receive-review | yes | no | `auto` |
-| 9 fix-plan | yes | no | `auto` |
+| 7 fullreview | no | no | unset |
+| 8 qodo | no | no | unset |
+| 9 receive-review | yes | no | `auto` |
+| 10 fix-plan | yes | no | `auto` |
+
+### 1.3 Full review (phase 7)
+
+Phase 7 runs ten reviewer personas against every change since the base commit (`git diff <base>` plus untracked files): correctness, security, security-triage, intent-coherence, style-conventions, docs-currency, cross-repo-contracts, user-experience, risk-assessment, and the challenger. The definitions are vendored in `fullreview/personas/`: verbatim copies of `skills/pr-review/sub-agents/*.md` from [fullsend-ai/agents](https://github.com/fullsend-ai/agents) at `e09a6458` (see `fullreview/README.md`). Nothing is fetched at install or run time.
+
+The phase session only orchestrates. It writes a target brief from the reviewed spec and the executed plan, spawns nine personas in parallel as default `task` agents, `wait`s for them, then spawns the challenger over their review files. Every subagent inherits the phase model (`RALPH_MODEL_DEFAULT`); unlike upstream, no persona pins a model of its own. The challenger keeps, downgrades, or discards each finding and merges duplicates. Its survivors are appended to `iter-N/review.md` under `## Phase 7: Full Review`, in the same `### Finding` format as the other review phases with severities mapped (`critical` stays `critical`; `high` and `medium` become `important`; `low` and `info` become `minor`), so phase 9 validates them like any other finding. Discarded findings appear in a table, not as findings.
+
+**Files.** The shell allocates the ten paths before the session starts, so the model never picks a name or counts a round: `<spec dir>/fullreview/<skill>__<repo>__<spec>__r<N>.md`, where `N` is how many times that skill has reviewed that repo for that spec. Iteration 0 is `r1`, iteration 1 is `r2`, and a rerun after a failure takes the next number. The allocation for an iteration is recorded in `iter-N/fullreview-slots.tsv`.
+
+**Completeness.** After the session the shell checks every file: non-empty, with a `## Verdict` and a `## Coverage` section. A persona that fails the check is recorded under `### Incomplete personas` in `review.md`, with its reason, and the loop carries on; phase 9 copies the names into its validation summary, because a persona that wrote nothing has not given a clean result. If **no** persona produced a usable review, the phase fails and the loop stops. Rerunning retries the phase and replaces the earlier attempt's section.
+
+**Policy.** The phase's bash policy (`<spec dir>/omp/fullreview.yml`) binds the subagents too: read-only `git` subcommands (`diff`, `log`, `show`, `status`, `ls-files`, `blame`, `rev-parse`, `merge-base`, with or without `-C <dir>`), `jq`, and the spec's `test_cmd`. Nothing else, so no persona can stash, reset, or check out over the executor's uncommitted work.
+
+**Not a pull request.** The personas were written for PR review. The phase tells them there is no PR, to judge from the change set and the spec, and to report any signal they lack (PR metadata, the scripts `risk-assessment` mentions) under Coverage.
+
+**Cost.** Ten subagents per iteration, and the phase runs every iteration (up to ten). There is no switch to turn it off.
 
 ## 2. Prerequisites
 
@@ -197,7 +216,7 @@ by `--from plan` has no start, so it shows no duration.
 **History.** Every iteration rollover appends the finished iteration's phases to `state.json`'s
 `history` array, so completed iterations stay on screen. Each phase entry records `started_at` when
 it starts and `finished_at` when it ends; history keeps the timestamps of finished iterations.
-Iteration 0 shows all nine phases; later iterations show the five loop phases. State files written
+Iteration 0 shows all ten phases; later iterations show the six loop phases. State files written
 before this feature have no `history`, so only their current iteration is shown.
 
 **Task status.** Tasks come from the iteration's execution plan — `plan-revised.md` for iteration 0,
@@ -240,7 +259,8 @@ test_cmd: go test
     ├── .lock/                  # present only while a run is active
     ├── watch.pid               # present only while a dashboard is open
     ├── spec-reviewed.md  plan.md  plan-testing.md  plan-revised.md
-    ├── iter-0/review.md  iter-0/fix-plan.md  iter-1/…
+    ├── iter-0/review.md  iter-0/fix-plan.md  iter-0/fullreview-slots.tsv  iter-1/…
+    ├── fullreview/             # <skill>__<repo>__<spec>__r<N>.md, one per persona and round…
     ├── omp/                    # per-phase bash policy configs
     ├── rendered/               # every prompt sent to an agent
     └── archive/                # superseded review files
@@ -288,7 +308,7 @@ The `qodo` phase runs a preflight before the review session:
 
 A repository the account cannot access is **not** a failure: the phase records
 `{"supported": false, …}` in `iter-N/qodo-preflight.json`, appends a "Qodo review skipped"
-note to `review.md`, marks the phase `skipped`, and the loop continues to phase 8. Every other
+note to `review.md`, marks the phase `skipped`, and the loop continues to phase 9. Every other
 failed check (missing CLI, auth, lookup error, unpushed base) stops the phase with an actionable
 error and no review is attempted. The review session writes `iter-N/qodo-context.json` and appends findings to `review.md`; a Qodo failure writes `iter-N/qodo-error.txt` and fails the phase rather than pretending the review was clean. The phase always runs Qodo with `--deep --full`; there is no fast checkpoint.
 
@@ -314,6 +334,9 @@ error and no review is attempted. The review session writes `iter-N/qodo-context
 | `Qodo does not expose repository '…'` | Not fatal: the phase is skipped and the loop continues. Register the repo or log in with an account that can access it to get Qodo findings. |
 | `base commit … is not on any remote-tracking branch` | Push the base commit or fetch the remote. |
 | `Qodo review failed: …` | Read `iter-N/qodo-error.txt`; fix auth/entitlement/transport, then rerun. `closed_preview` means the org is not enrolled; do not retry until it is. |
+| `Full review: none of the 10 personas produced a usable review` | Every persona is listed under `### Incomplete personas` in `iter-N/review.md` with its reason. Fix the cause (model, quota, timeout), then rerun; the retry replaces that section. |
+| `Full review: … has no '## Phase 7: Full Review' section` | The session ended without appending its findings. Rerun. |
+| `WARNING: Full review: N/10 personas completed` | Not fatal. The missing personas are recorded in `review.md` and carried into the phase 9 summary. Rerun the phase only if you want their review. |
 | `Phase <x> failed. Fix the cause, then rerun: ralph <spec>` | Read the agent output above it, fix, rerun. |
 | `Interrupted` (exit 130) | Rerun to resume. |
 | `Iteration limit reached` | Read the last `review.md`; finish by hand or adjust the spec and start a new spec name. |

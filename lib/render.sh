@@ -66,6 +66,10 @@ jq -Rsj \
     --arg QODO_CONTEXT "$(val QODO_CONTEXT ralph_path qodo_context)" \
     --arg QODO_ERROR "$(val QODO_ERROR ralph_path qodo_error)" \
     --arg QODO_CAPTURE "${QODO_CAPTURE:-${RALPH_INSTALL_DIR:-$(dirname "$RALPH_LIB_DIR")}/bin/qodo-capture}" \
+    --arg FULLREVIEW_DIR "${FULLREVIEW_DIR:-${RALPH_INSTALL_DIR:-$(dirname "$RALPH_LIB_DIR")}/fullreview}" \
+    --arg FULLREVIEW_SLOTS "${FULLREVIEW_SLOTS:-}" \
+    --arg REPO_NAME "$(basename "$(val REPO_DIR ralph_get repo_dir)")" \
+    --arg SPEC_NAME "$(basename "$(val ORIGINAL_SPEC ralph_get spec_path)" .md)" \
     --arg PITFALLS "$(val PITFALLS ralph_path pitfalls)" \
     --arg MODEL "$(val MODEL ralph_model "$(ralph_get current_phase)")" \
     --arg BASE_COMMIT "$(val BASE_COMMIT ralph_get base_commit)" \

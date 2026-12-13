@@ -115,6 +115,25 @@ ralph_write_qodo_config() {
     ]}, tools:{outputMaxColumns:0, artifactSpillThreshold:1000}}' > "$file"
 }
 
+# ralph_write_fullreview_config <file> <test_cmd>
+# The full review is read-only: git history and diff commands, jq, and the spec's test command.
+# Subagents inherit this policy, so no persona can switch branches, stash, reset, or restore the
+# executor's uncommitted work, which is the only copy of it.
+ralph_write_fullreview_config() {
+    local file="$1" cmd="$2" sub
+    local -a rules=() read_only=(diff log show status ls-files blame rev-parse merge-base)
+    mkdir -p "$(dirname "$file")"
+    for sub in "${read_only[@]}"; do
+        rules+=("git $sub" "git $sub *" "git -C * $sub" "git -C * $sub *")
+    done
+    printf '%s\n' "${rules[@]}" | jq -Rn --arg cmd "$cmd" '{bash:{patterns:(
+        [inputs | {match:., approval:"allow"}]
+        + [{match:"jq *", approval:"allow"},
+           {match:$cmd, approval:"allow"},
+           {match:($cmd + " *"), approval:"allow"},
+           {match:"*", approval:"deny"}])}}' > "$file"
+}
+
 # ralph_qodo_repo_locator <repo dir>
 # Prints the provider repository path (owner/repo or group/subgroup/repo) from origin.
 ralph_qodo_repo_locator() {
