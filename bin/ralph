@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Thin wrapper: locate the install dir, absolutise paths, hand off to the justfile.
+# CLI entrypoint for Ralph's Loop.
+# Resolves the clone directory through symlinks, dispatches `watch` directly to
+# bin/ralph-watch (requires python3, not just), and hands `prepare` / run
+# invocations with absolutized spec paths to justfile.
 set -euo pipefail
 
 usage() {
@@ -23,6 +26,7 @@ if [ "$#" -eq 0 ]; then
 fi
 
 install_dir="$(dirname "$(dirname "$(readlink -f "$0")")")"
+# Dispatch watch before the just check so the dashboard works with only python3.
 if [ "$1" = watch ]; then
     shift
     if ! command -v python3 >/dev/null 2>&1; then
@@ -80,4 +84,5 @@ case "$from" in
     *) echo "ERROR: unknown start phase '$from'. Allowed: brainstorm, plan" >&2; exit 2 ;;
 esac
 
+# Absolutize the spec path so state.json records a canonical path regardless of caller cwd.
 exec just --justfile "$install_dir/justfile" run "$(realpath -m -- "$spec")" "$from"

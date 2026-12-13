@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
-# Capture a synchronous Qodo review to a file so the agent can read the full JSON.
+# Capture a synchronous `qodo review` stdout stream to a file so Phase 8 agents
+# can inspect the complete JSON with jq/read without bash-tool output truncation.
+#
 # Usage: qodo-capture <output.json> <qodo review args...>
+#
+# Creates parent directories for <output.json>, forwards all remaining arguments
+# to `qodo review`, redirects stdout to <output.json>, leaves stderr attached,
+# and exits with `qodo review`'s status (or 2 on missing arguments).
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then

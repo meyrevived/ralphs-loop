@@ -1,5 +1,25 @@
 #!/usr/bin/env bash
-# Regression suite. Stubs omp/qodo, throwaway git repos under mktemp -d. No network, no model calls.
+# Regression test suite for Ralph's Loop.
+#
+# Usage:
+#   ./tests/regress.sh
+#   Exits 0 when all checks pass, 1 when any check fails.
+#
+# Scope:
+#   - install.sh symlink installation, guards, --standards-dir, and --uninstall
+#   - bin/ralph CLI wrapper, `ralph prepare`, `ralph watch`, and `--from plan`
+#   - Full 10-phase loop orchestration, model routing/overrides, Qodo preflight,
+#     phase 7 fullreview (vendored persona blob hashes + slots.sh), multi-iteration
+#     rollover/history/limit, failure/resume/timeout, and git/lock/spec guards
+#   - bin/ralph-watch (--once rendering, durations, statuses, tasks, ANSI styling,
+#     truncation, CLI guards, live helper units, autostart, PID/PTY lifecycle)
+#   - extensions/phase1-max-thinking.js hook behavior (when `node` is on PATH)
+#
+# Environment & requirements:
+#   - Runs offline with stubbed `omp`, `qodo`, and `gnome-terminal` inside a
+#     throwaway `mktemp -d` directory removed on EXIT. No network or model calls.
+#   - Requires: bash, git, jq, just, python3, timeout, GNU grep (-P).
+#   - Optional: node (if absent, the phase-1 extension checks are skipped).
 set -u
 
 CLONE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
@@ -9,6 +29,8 @@ SYSPATH="$PATH"
 pass=0
 fail=0
 
+# Assert a shell condition and record PASS/FAIL; dumps up to 40 lines of $out on failure.
+# Args: $1 = check label, $2 = shell condition string passed to eval.
 ck() {
     if eval "$2"; then
         echo "PASS  $1"
@@ -21,11 +43,16 @@ ck() {
 }
 
 # --- stubs -----------------------------------------------------------------
+# Fake `omp` and `qodo` binaries prepended to PATH so the suite runs offline.
 mkdir -p "$T/stubs"
 cat > "$T/stubs/omp" <<'EOF'
 #!/usr/bin/env bash
-# Phase comes from RALPH_PHASE_NAME (set by lib/agent.sh). Outputs go to RALPH_PHASE_OUTPUT.
-# Interactive phase 1 passes no phase env and takes the prompt as its last positional argument.
+# Stub omp binary. Phase comes from RALPH_PHASE_NAME (set by lib/agent.sh); outputs go to
+# RALPH_PHASE_OUTPUT. Interactive phase 1 passes no phase env and takes the prompt as its
+# last positional argument.
+# Fault-injection env vars: STUB_LOG, STUB_PHASE_LOG, STUB_FAIL_PHASE, STUB_SKIP_OUTPUT,
+# STUB_NO_MARKER, STUB_SLEEP_PHASE, STUB_STOP_AT, STUB_NO_DECISION, STUB_NO_TASKS,
+# STUB_FULLREVIEW_MISSING, STUB_FULLREVIEW_BAD, STUB_FULLREVIEW_NO_SECTION.
 set -u
 last=""
 for a in "$@"; do last="$a"; done
@@ -139,6 +166,8 @@ EOF
 
 cat > "$T/stubs/qodo" <<'EOF'
 #!/usr/bin/env bash
+# Stub qodo binary handling `--version`, `read whoami`, and `codebase search-repos`.
+# Fault-injection env vars: STUB_QODO_AUTH_FAIL=1, STUB_QODO_UNSUPPORTED=1.
 set -u
 args="$*"
 case "$args" in
@@ -179,7 +208,9 @@ export COLUMNS=100
 unset NO_COLOR DISPLAY WAYLAND_DISPLAY GT_FAIL
 
 # --- helpers ---------------------------------------------------------------
+# Fixture and assertion helpers shared across sections.
 n=0
+# Create a clean git repo on branch `main` with an `origin` remote and remote-tracking ref.
 mkrepo() {
     mkdir -p "$1"
     git -C "$1" init -q -b main
@@ -189,10 +220,12 @@ mkrepo() {
     git -C "$1" remote add origin "https://github.com/example/$(basename "$1").git"
     git -C "$1" update-ref refs/remotes/origin/main HEAD
 }
+# Write a minimal valid spec file at $1 pointing `repo:` at $2.
 mkspec() {
     mkdir -p "$(dirname "$1")"
     printf -- '---\ntitle: x\nrepo: %s\ntest_cmd: go test\n---\n# Spec\n' "$2" > "$1"
 }
+# Allocate a fresh isolated repo/spec/work-dir case (sets C, R, SPEC, ST, S) and clear STUB_LOG.
 fresh() {
     n=$((n + 1))
     C="$T/c$n"
@@ -204,14 +237,19 @@ fresh() {
     mkspec "$SPEC" ../repo
     : > "$STUB_LOG"
 }
+# Run `ralph "$SPEC"` non-interactively, capturing combined output in $out and exit code in $rc.
 ralph_run() {
     out=$(ralph "$SPEC" 2>&1 </dev/null)
     rc=$?
 }
+# Query the current case's state.json ($ST) with jq -r.
 js() { jq -r "$1" "$ST"; }
+# Summarize recorded stub omp invocations as "omp <phase> <iter>;...".
 calls() { cut -d' ' -f1-3 "$STUB_LOG" | tr '\n' ';'; }
+# Build a minimal PATH directory at $1 containing symlinks to the named binaries only.
 minpath() { mkdir -p "$1"; local d="$1" b; shift; for b in "$@"; do ln -sf "$(PATH="$T/stubs:$SYSPATH" command -v "$b")" "$d/$b"; done; }
 ESC=$'\x1b'
+# Allocate a fresh standalone dashboard directory (sets W and WST).
 wdash() { n=$((n+1)); W="$T/w$n"; WST="$W/state.json"; mkdir -p "$W"; }
 mkstate() { # mkstate FILE ITERATION EXECUTE_STATUS RUN_STATUS
     mkdir -p "$(dirname "$1")"
@@ -224,8 +262,11 @@ mkstate() { # mkstate FILE ITERATION EXECUTE_STATUS RUN_STATUS
         "execute":{status:$ex},"verify":{status:"pending"},"fullreview":{status:"pending"},"qodo":{status:"pending"},
         "receive-review":{status:"pending"},"fix-plan":{status:"pending"}}}' > "$1"
 }
+# Render one ralph-watch frame against $WST; captures output in $out and status in $rc.
 wonce() { out=$(COLUMNS="${COLUMNS:-100}" "$CLONE/bin/ralph-watch" --state "$WST" --once "$@" 2>&1 </dev/null); rc=$?; }
+# Print the maximum character length across lines read from stdin.
 maxlen() { python3 -c 'import sys; print(max((len(l) for l in sys.stdin.read().splitlines()), default=0))'; }
+# Render one ralph-watch frame by resolving a spec file path ($1) instead of --state.
 wspec_once() { out=$("$CLONE/bin/ralph-watch" "$1" --once 2>&1 </dev/null); rc=$?; }
 # Run the Python helper-unit fixture; its JSON result lands in $units.
 watch_units() { units=$(WATCH_BIN="$CLONE/bin/ralph-watch" python3 "$T/watch_units.py" "$ST" "$ST.bad" "$S"); }
@@ -251,9 +292,11 @@ wstop() {
     done
     kill -KILL "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wrc=99
 }
+# Return 0 when watch.pid ($1) holds numeric pid $2 and an ISO-8601 UTC started_at timestamp.
 watch_pid_ok() { jq -e ".pid == $2" "$1" >/dev/null 2>&1 && jq -e '.started_at | test("^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$")' "$1" >/dev/null 2>&1; }
 
 # --- wrapper ---------------------------------------------------------------
+# CLI usage, --from validation, `ralph watch` dispatch, and prerequisite gating in bin/ralph.
 out=$(ralph 2>&1 </dev/null); rc=$?
 ck "wrapper: no args -> usage, exit 2" '[ $rc -eq 2 ] && grep -q "Usage: ralph" <<<"$out"'
 out=$(ralph --help 2>&1 </dev/null); rc=$?
@@ -427,6 +470,7 @@ fresh; STUB_FULLREVIEW_MISSING=all ralph_run
 ck "fullreview: no usable review at all fails the phase and stops the loop" '[ $rc -eq 1 ] && [ "$(js ".phases.fullreview.status")" = failed ] && grep -q "none of the 10 personas produced a usable review" <<<"$out" && ! grep -q "omp qodo" "$STUB_LOG" && [ "$(grep -c "^- .*: no review file written" "$S/iter-0/review.md")" -eq 10 ] && [ "$(js .run_status)" = active ]'
 ralph_run
 ck "fullreview: rerun after a total failure replaces the gap record" '[ $rc -eq 0 ] && [ "$(grep -c "^### Incomplete personas" "$S/iter-0/review.md")" -eq 0 ] && [ "$(grep -c "^## Phase 7: Full Review" "$S/iter-0/review.md")" -eq 1 ]'
+# Valid persona files alone are not enough: review.md itself must carry "## Phase 7: Full Review".
 fresh; STUB_FULLREVIEW_NO_SECTION=1 ralph_run
 ck "fullreview: review files without the review section fail the phase" '[ $rc -eq 1 ] && grep -q "has no .## Phase 7: Full Review. section" <<<"$out" && [ "$(js ".phases.fullreview.status")" = failed ]'
 fresh; STUB_FAIL_PHASE=verify ralph_run
@@ -579,6 +623,7 @@ ck "watch spec: quoted repo value resolves" '[ $rc -eq 0 ] && grep -qx "Ralph: f
 wspec_once "$T/missing.md"
 exp="ERROR: Spec not found: $T/missing.md"
 ck "watch spec: missing spec file is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+
 # --- special paths ---------------------------------------------------------
 fresh; X="$T/special/a b&c|d\"e'f"; mkrepo "$X/repo"; mkspec "$X/sp ec&s/feat.md" ../repo
 ST="$X/repo-ralph-work/feat/state.json"; S="$X/repo-ralph-work/feat"; R="$X/repo"; SPEC="$X/sp ec&s/feat.md"
@@ -760,7 +805,8 @@ printf '### Task 1: alpha\n**Report:** done\n' > "$W/plan-revised.md"
 wonce --no-color
 ck "watch duration: history blocks keep their own durations" '[ "$(grep -c "^  Execute (1h00m)$" <<<"$out")" -eq 1 ]'
 
-
+# --- watch status ----------------------------------------------------------
+# Unknown, missing, failed, and skipped phase status formatting and SGR colours.
 wdash; mkdir -p "$W/iter-0"; printf '### Task 1: a\n**Report:** done\n' > "$W/iter-0/fix-plan.md"
 printf '{"iteration":1,"phases":{"execute":{"status":"complete"},"verify":{},"qodo":{"status":"bogus"},"receive-review":{"status":null}}}\n' > "$WST"
 wonce
@@ -777,6 +823,8 @@ jq '.phases.verify.status = "failed" | .phases.qodo.status = "skipped" | .phases
 wonce
 ck "watch status: failed and skipped phases carry suffix and colour" 'grep -qxF "$ESC[31m  Verify (failed)$ESC[0m" <<<"$out" && grep -qxF "$ESC[33m  Qodo (skipped)$ESC[0m" <<<"$out" && grep -qxF "$ESC[32m  Execute$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m  Fix plan$ESC[0m" <<<"$out" && ! grep -qF "(failed) (failed)" <<<"$out"'
 
+# --- watch tasks -----------------------------------------------------------
+# Plan task parsing (ordering, CRLF, Report placeholders, truncated writes) and running-task state.
 wdash; mkstate "$WST" 0 complete active
 printf '### Task 3: third\n**Report:** done\n\n### Task 1: first\n**Report:** _(to be filled by executor — summarize what was done)_\n\n### Task 2: second\n' > "$W/plan-revised.md"
 wonce --no-color
@@ -854,6 +902,8 @@ printf '%s' '{"iteration":1,"history":[{"iteration":0,"phases":{"brainstorm":{"s
 wonce
 ck "watch tasks: history block never marks a task running" '[ "$(grep -cF "$ESC[1;97m  Execute$ESC[0m" <<<"$out")" -eq 1 ] && grep -qxF "$ESC[38;5;244m    Task 2: hist-open$ESC[0m" <<<"$out" && grep -qxF "$ESC[32m    Task 1: cur-done$ESC[0m" <<<"$out" && [ "$(grep -cF "$ESC[1;97m" <<<"$out")" -eq 1 ]'
 
+# --- watch style & truncation ----------------------------------------------
+# SGR colour table, NO_COLOR/--color/--no-color precedence, and COLUMNS clipping with ellipsis.
 wdash; mkstate "$WST" 0 running active
 jq '.phases.verify.status = "failed" | .phases.qodo.status = "skipped"' "$WST" > "$W/tmp" && mv "$W/tmp" "$WST"
 printf '### Task 1: alpha\n**Report:** done\n\n### Task 2: beta\n**Report:** done\n\n### Task 3: gamma\n**Report:** _(to be filled by executor)_\n\n### Task 4: delta\n**Report:** _(to be filled by executor)_\n' > "$W/plan-revised.md"
@@ -907,6 +957,8 @@ ck "watch style: COLUMNS=0 and COLUMNS=abc fall back to 100" '[ "$o0" = "$want10
 COLUMNS=5 "$CLONE/bin/ralph-watch" --state "$WST" --once > "$W/color5.out" 2>&1
 ck "watch style: truncation runs on plain text, not escape bytes" '[ "$(sed -n 4p "$W/color5.out")" = "$ESC[32m  Br…$ESC[0m" ] && [ "$(sed -n 4p "$W/color5.out" | wc -c)" -eq 17 ]'
 
+# --- watch CLI & --once guards ---------------------------------------------
+# Missing/malformed state errors, flag validation, --interval clamping, broken pipe, and watch.pid bypass.
 wdash
 start=$SECONDS; wonce
 ck "watch once: missing state exits 1 immediately" '[ $rc -eq 1 ] && [ "$out" = "ERROR: state file not found: $WST" ] && [ $((SECONDS - start)) -le 2 ]'
@@ -976,11 +1028,10 @@ ck "watch live: poll_frame renders a readable state" '[ "$(jq -c .poll_ok <<<"$u
 ck "watch live: poll_frame returns None for malformed or missing state" '[ "$(jq -c .poll_bad <<<"$units")" = true ] && [ "$(jq -c .poll_none <<<"$units")" = true ]'
 
 # --- slash command ---------------------------------------------------------
-
 ck "command: /ralph installed and uses no bash deadline" 'grep -q "timeout: 0" "$OMPDIR/commands/ralph.md" && grep -q "^description:" "$OMPDIR/commands/ralph.md"'
 
-
 # --- watch autostart -------------------------------------------------------
+# lib/watch.sh gnome-terminal spawn rules, RALPH_WATCH/RALPH_WATCH_COLOR, warnings, and prepare wait.
 mkdir -p "$T/gnt"
 printf '%s\n' '#!/usr/bin/env bash' 'set -u' '[ -n "${GT_ENV_LOG:-}" ] && printf "%s\n" "${RALPH_WATCH_WAIT_MS:-}" >> "$GT_ENV_LOG"' 'printf "%s\n" "$@" >> "${GT_LOG:?}"' '[ -n "${GT_FAIL:-}" ] && exit 1' 'exit 0' > "$T/gnt/gnome-terminal"
 chmod +x "$T/gnt/gnome-terminal"
@@ -1065,6 +1116,7 @@ PATH="$T/gnt:$PATH" RALPH_WATCH=1 GT_FAIL=1 GT_LOG="$GT_LOG" ralph_run
 ck "watch autostart: a failed window leaves the run complete" '[ $rc -eq 0 ] && [ "$(js .run_status)" = complete ] && [ "$(js '.phases.execute.status')" = complete ] && [ "$(grep -c "could not open the dashboard window" <<<"$out")" -eq 1 ] && [ -f "$S/iter-0/review.md" ]'
 
 # --- watch lifecycle -------------------------------------------------------
+# Live watcher PID ownership/staleness, waiting frames, malformed-state recovery, signals, and PTY behavior.
 wdash; mkstate "$WST" 0 running active
 wstart "$WST"
 waitfor '[ -s "$W/watch.pid" ]'
@@ -1165,6 +1217,8 @@ wdash; mkstate "$WST" 0 running halted
 out=$(COLUMNS=200 LINES=60 RALPH_WATCH_WAIT_MS=200 timeout 2 "$CLONE/bin/ralph-watch" --state "$WST" --no-color --interval 50 </dev/null 2>"$T/e"); rc=$?
 ck "watch live: a halted run renders once and exits" '[ $rc -eq 0 ] && [ "$(grep -cxF "Ralph: feat.md  branch: ralph/feat  base: 0123456  status: halted  iteration: 0" <<<"$out")" -eq 1 ] && [ ! -s "$T/e" ]'
 
+# PTY harness for live ralph-watch checks. Modes: "" (quit & restore), "winch" (SIGWINCH redraw),
+# "resize" (TIOCSWINSZ re-measure), "scroll" (full-frame dump to scrollback on quit).
 cat > "$T/pty_watch.py" <<'PYEOF'
 import fcntl, os, pty, select, signal, struct, sys, termios, time
 
@@ -1278,7 +1332,9 @@ first=$(jq -r .pid "$W/watch.pid")
 out=$(RALPH_WATCH_WAIT_MS=2000 timeout 5 "$CLONE/bin/ralph-watch" --state "$WST" --no-color </dev/null 2>&1); rc=$?
 ck "watch live: a second watcher for the same spec exits 0" '[ $rc -eq 0 ] && [ "$out" = "ralph watch already running (pid $first)" ] && [ "$(jq -r .pid "$W/watch.pid")" = "$first" ] && kill -0 "$first"'
 wstop
+
 # --- phase-1 extension -----------------------------------------------------
+# Tests extensions/phase1-max-thinking.js `input` and `tool_call` hooks in Node (skipped if `node` is absent).
 if command -v node >/dev/null 2>&1; then
     cp "$CLONE/extensions/phase1-max-thinking.js" "$T/phase1.mjs"
     cat > "$T/phase1_test.mjs" <<'JSEOF'
@@ -1315,8 +1371,9 @@ JSEOF
     ck "extension: writing spec-reviewed ends phase-1 rewriting" '[ "$(jq -r .afterSpec <<<"$out")" = null ]'
     ck "extension: starting the loop ends phase-1 rewriting" '[ "$(jq -r .afterLoop <<<"$out")" = null ]'
 fi
-# --- install guards --------------------------------------------------------
 
+# --- install guards --------------------------------------------------------
+# Prerequisite failure behavior, foreign-file refusal, --standards-dir, optional deps, and --uninstall.
 mkdir -p "$T/noomp"
 for b in bash dirname readlink just jq git qodo; do ln -sf "$(PATH="$T/stubs:$SYSPATH" command -v "$b")" "$T/noomp/$b"; done
 out=$(PATH="$T/noomp" "$CLONE/install.sh" --prefix "$T/p2" --omp-agent-dir "$T/oa2" 2>&1); rc=$?
