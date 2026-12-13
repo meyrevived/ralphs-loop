@@ -25,6 +25,8 @@ done
 
 link="$prefix/bin/ralph"
 target="$clone/bin/ralph"
+watch_link="$prefix/bin/ralph-watch"
+watch_target="$clone/bin/ralph-watch"
 command_link="$omp_agent_dir/commands/ralph.md"
 command_target="$clone/commands/ralph.md"
 extension_link="$omp_agent_dir/extensions/phase1-max-thinking.js"
@@ -115,6 +117,7 @@ remove_standards() {
 if [ "$uninstall" -eq 1 ]; then
     status=0
     remove_link "$link" "$target" || status=1
+    remove_link "$watch_link" "$watch_target" || status=1
     remove_link "$command_link" "$command_target" || status=1
     remove_link "$extension_link" "$extension_target" || status=1
     if [ -n "$standards_dir" ]; then
@@ -143,8 +146,18 @@ if [ "$missing" -eq 1 ]; then
     echo "ERROR: install the missing prerequisites, then rerun ./install.sh" >&2
     exit 1
 fi
+declare -A optional_urls=(
+    [python3]="https://www.python.org/downloads/"
+    [gnome-terminal]="https://wiki.gnome.org/Apps/Terminal"
+)
+for bin in python3 gnome-terminal; do
+    if ! command -v "$bin" >/dev/null 2>&1; then
+        echo "MISSING (optional): $bin — needed for 'ralph watch' (${optional_urls[$bin]})" >&2
+    fi
+done
 
 install_link "$link" "$target"
+install_link "$watch_link" "$watch_target"
 install_link "$command_link" "$command_target"
 install_link "$extension_link" "$extension_target"
 

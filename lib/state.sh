@@ -4,6 +4,9 @@
 PHASE_ORDER=("brainstorm" "plan" "plan-testing" "revise" "execute" "verify" "qodo" "receive-review" "fix-plan")
 LOOP_PHASES=("execute" "verify" "qodo" "receive-review" "fix-plan")
 
+# Initialize a fresh state.json for a new run. Takes spec path, repo dir, work dir,
+# spec dir, branch name, and base commit. Writes the full initial state, including
+# an empty history array that ralph_start_iteration appends to per iteration.
 ralph_init_state() {
     local spec="$1" repo="$2" work="$3" sdir="$4" branch="$5" base="$6"
     # jq --arg escapes quotes/backslashes in user-supplied values
@@ -28,7 +31,8 @@ ralph_init_state() {
         "qodo": {status: "pending"},
         "receive-review": {status: "pending"},
         "fix-plan": {status: "pending"}
-      }
+      },
+      history: []
     }' > "$RALPH_STATE_FILE"
 }
 
@@ -50,13 +54,37 @@ ralph_phase_status() {
     jq -r --arg p "$1" '.phases[$p].status' "$RALPH_STATE_FILE"
 }
 
+# ISO-8601 UTC timestamp shared by phase records and history.recorded_at.
+ralph_utc_now() {
+    date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+# Set a phase status and maintain its timestamps: running records started_at and
+# clears finished_at, a terminal status records finished_at, and pending clears
+# both. A rerun therefore replaces the previous attempt's timestamps.
 ralph_set_phase() {
     ralph_require_phase "$1"
-    ralph_jq_update --arg p "$1" --arg s "$2" '.phases[$p].status = $s | .current_phase = $p'
+    local phase="$1" status="$2" now
+    now=$(ralph_utc_now)
+    case "$status" in
+        running)
+            ralph_jq_update --arg p "$phase" --arg s "$status" --arg t "$now" \
+                '.phases[$p] = ((.phases[$p] // {}) + {status: $s, started_at: $t}) | del(.phases[$p].finished_at) | .current_phase = $p' ;;
+        complete|failed|skipped)
+            ralph_jq_update --arg p "$phase" --arg s "$status" --arg t "$now" \
+                '.phases[$p] = ((.phases[$p] // {}) + {status: $s, finished_at: $t}) | .current_phase = $p' ;;
+        pending)
+            ralph_jq_update --arg p "$phase" --arg s "$status" \
+                '.phases[$p] = {status: $s} | .current_phase = $p' ;;
+        *)
+            ralph_jq_update --arg p "$phase" --arg s "$status" \
+                '.phases[$p] = ((.phases[$p] // {}) + {status: $s}) | .current_phase = $p' ;;
+    esac
 }
 
 ralph_fail_running_phases() {
-    ralph_jq_update '.phases |= map_values(if .status == "running" then .status = "failed" else . end)'
+    ralph_jq_update --arg t "$(ralph_utc_now)" \
+        '.phases |= map_values(if .status == "running" then .status = "failed" | .finished_at = $t else . end)'
 }
 
 ralph_require_phase() {
@@ -70,11 +98,20 @@ ralph_require_phase() {
     exit 1
 }
 
+# Begin the next loop iteration: archive the finished iteration's phase statuses
+# and timestamps into history, increment the iteration counter, and reset loop
+# phases to pending without timestamps.
 ralph_start_iteration() {
     local p
+    # Dashboard-only: the loop never reads history back. Captured before the reset so the
+    # finished iteration's phase statuses survive. '.history // []' covers pre-history state files.
+    ralph_jq_update --arg ts "$(ralph_utc_now)" \
+        '.history = ((.history // []) + [{iteration: .iteration, recorded_at: $ts, phases: .phases}])'
+    # Advance the iteration counter and enter the execute phase.
     ralph_jq_update '.iteration += 1 | .current_phase = "execute"'
+    # Reset each loop phase so the new iteration starts clean and carries no stale timestamps.
     for p in "${LOOP_PHASES[@]}"; do
-        ralph_jq_update --arg p "$p" '.phases[$p].status = "pending"'
+        ralph_jq_update --arg p "$p" '.phases[$p] = {status: "pending"}'
     done
 }
 

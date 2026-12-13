@@ -19,6 +19,7 @@ run spec from="brainstorm":
     source "$RALPH_INSTALL_DIR/lib/spec.sh"
     source "$RALPH_INSTALL_DIR/lib/git.sh"
     source "$RALPH_INSTALL_DIR/lib/state.sh"
+    source "$RALPH_INSTALL_DIR/lib/watch.sh"
 
     missing=()
     for bin in jq git just omp qodo; do
@@ -151,6 +152,9 @@ run spec from="brainstorm":
     case "$(ralph_get run_status)" in
         complete|halted) summary; exit 0 ;;
     esac
+    # Dashboard window, if any: after the lock is held and after the complete|halted early exit, so a
+    # rerun that only prints the summary never opens one.
+    ralph_watch_autostart "$spec" "$RALPH_SPEC_DIR" "$RALPH_SPEC_NAME"
 
     for phase in brainstorm plan plan-testing revise; do
         run_phase "$phase"
@@ -183,6 +187,7 @@ run spec from="brainstorm":
 
 # Render the phase 1 prompt and print its paths. Creates no branch, lock, or state: the
 # /ralph command runs the brainstorm in the invoking session, then calls run --from plan.
+# Opens the dashboard when enabled so /ralph shows the view during phase 1.
 [no-exit-message]
 prepare spec:
     #!/usr/bin/env bash
@@ -191,6 +196,7 @@ prepare spec:
     source "$RALPH_INSTALL_DIR/lib/spec.sh"
     source "$RALPH_INSTALL_DIR/lib/state.sh"
     source "$RALPH_INSTALL_DIR/lib/models.sh"
+    source "$RALPH_INSTALL_DIR/lib/watch.sh"
 
     [ -f "$spec" ] || { ralph_err "Spec not found: $spec"; exit 1; }
     ralph_resolve_spec "$spec" || exit 1
@@ -223,6 +229,8 @@ prepare spec:
         ralph_err "Brainstorm prompt is empty or unrendered: $prompt"
         exit 1
     fi
+    # Phase 1 has no state.json yet; the dashboard shows a waiting frame until run starts.
+    ralph_watch_autostart "$spec" "$RALPH_SPEC_DIR" "$RALPH_SPEC_NAME" "$RALPH_WATCH_PREPARE_WAIT_MS"
     printf 'repo_dir=%s\nspec_dir=%s\nprompt=%s\nreviewed_spec=%s\n' \
         "$RALPH_REPO_DIR" "$RALPH_SPEC_DIR" "$prompt" "$RALPH_SPEC_DIR/spec-reviewed.md"
 

@@ -6,12 +6,14 @@ usage() {
     cat <<'EOF'
 Usage: ralph <spec.md> [--from brainstorm|plan]
        ralph prepare <spec.md>
+       ralph watch <spec.md> [--state PATH] [--once] [--no-color] [--interval MS]
 
   <spec.md>   runs or resumes Ralph's Loop for the spec; its frontmatter 'repo:' names the target repo.
 
   --from plan        skip phase 1 and require the reviewed spec written by the invoking session
                      (the /ralph command does this after an interactive brainstorm)
   prepare            render the phase 1 prompt and print the paths; creates no branch or state
+  watch              open the read-only dashboard for the spec's loop state in this terminal
 EOF
 }
 
@@ -21,6 +23,14 @@ if [ "$#" -eq 0 ]; then
 fi
 
 install_dir="$(dirname "$(dirname "$(readlink -f "$0")")")"
+if [ "$1" = watch ]; then
+    shift
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "ERROR: python3 is not on PATH. Install Python 3 to use 'ralph watch'." >&2
+        exit 1
+    fi
+    exec "$install_dir/bin/ralph-watch" "$@"
+fi
 if ! command -v just >/dev/null 2>&1; then
     echo "ERROR: 'just' is not on PATH. Install it: https://github.com/casey/just#installation" >&2
     exit 1
