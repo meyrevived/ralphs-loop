@@ -6,7 +6,6 @@ A spec walks into a shell state machine; ten phases later, reviewed, tested code
 ## Contents
 
 - [What it does](#what-it-does)
-  - [Required skills](#required-skills)
   - [Reasoning effort and delegation](#reasoning-effort-and-delegation)
   - [Full review (phase 7)](#full-review-phase-7)
 - [Prerequisites](#prerequisites)
@@ -47,25 +46,6 @@ brainstorm → plan → plan-testing → revise → ┌─ execute → verify �
 **Test scope is fixed in `plan-testing`.** Implementation tasks in `plan.md` do not specify tests. `plan-testing` inspects the repository's real test layers (unit, integration, e2e, ...) and writes test tasks with exact cases in pseudo-code. It audits the existing tests that touch the changed code and plans **additive extensions** to those files when the new code adds cases (new table rows, `When`/`It` cases, parameterized cases, fixtures, or e2e scenarios), as well as new test files where no suite exists. `revise` copies those tasks into the executable plan; `execute` may not invent tests (an executor writing its own exam is how you get `assert True` and a gold star). No later phase may add test coverage: a fix may correct a provably wrong test, but new coverage requires a human decision (either a new `plan-testing` pass or an explicit `## Human-approved follow-up` section in the review and test plan).
 
 **Spec fidelity gates.** Think of these as a polite but relentless *nudnik* with a clipboard: `revise`, `verify`, `receive-review`, and `fix-plan` must build a goal-by-goal table against `spec-reviewed.md`, prove each goal is met, and report scope creep (`plan` also ends with a spec coverage table). `verify` and `receive-review` audit tests against `plan-testing` and flag invented, weakened, or wrong-layer tests.
-
-### Required skills
-
-Every phase prompt names the skills it must read under **Required skills** and states that the phase does not run without them. A missing skill stops the phase with an explicit error; the phase does not improvise. Each phase applies the compatible parts and overrides the rest:
-
-| Phase | Required skills | Overridden |
-|---|---|---|
-| 1 brainstorm | `brainstorming` | `docs/superpowers/specs/` path, invoking `writing-plans`, questions in a headless run |
-| 2 plan | `writing-plans`; `go-coding-standards` / `ginkgo-testing-standards` when applicable | complete code in every step, tests/TDD inside the plan, `docs/superpowers/plans/` path, execution handoff |
-| 3 plan-testing | `test-driven-development` + `references/test-quality.md`; `ginkgo-testing-standards` / `go-coding-standards` when applicable | RED-GREEN order; this phase defines test scope |
-| 4 revise | `writing-plans`; `go-coding-standards` / `ginkgo-testing-standards` when applicable | complete code, new tests, `docs/superpowers/plans/` path, execution handoff |
-| 5 execute | `subagent-driven-development`, `test-driven-development`, `verification-before-completion`; `go-coding-standards` / `ginkgo-testing-standards` when applicable | RED-GREEN order, git worktrees, `.superpowers/` ledger and per-task reviewer subagents, asking a human, committing; one sequential implementer subagent per task, reviews deferred to phase 6 |
-| 6 verify | `verification-before-completion`, `requesting-code-review`, `test-driven-development/references/test-quality.md`; the Go/Ginkgo standards when applicable | fixing anything; this phase verifies and reports |
-| 7 fullreview | `verification-before-completion`, `requesting-code-review` | fixing, claiming a clean review from incomplete coverage |
-| 8 qodo | `verification-before-completion`, `requesting-code-review` | fixing, claiming a clean review from incomplete coverage |
-| 9 receive-review | `receiving-code-review`, `test-driven-development/references/test-quality.md`; the Go/Ginkgo standards when applicable | implementing fixes, asking a human |
-| 10 fix-plan | `writing-plans`, `test-driven-development`; `go-coding-standards` / `ginkgo-testing-standards` when applicable | new test coverage, `docs/superpowers/plans/` path, execution handoff |
-
-All nine required skills are bundled in [`skills/`](skills/) (vendored from `infra-superpowers`) and symlinked into `<omp-agent-dir>/skills/` by `./install.sh`, so no external plugin or marketplace setup is required. Confirm visibility with `omp skill list`. `./install.sh --standards-dir DIR` remains available to override `go-coding-standards` and `ginkgo-testing-standards` from an external directory.
 
 ### Reasoning effort and delegation
 
@@ -112,8 +92,7 @@ Before you fire up `ralph` with the *chutzpah* of someone who never reads requir
 - `omp` (oh-my-pi), `just`, `jq`, `git`
 - [Qodo CLI](https://docs.qodo.ai/agentic-toolbox/cli), logged in (`qodo login`). If the account can access the target repository, phase 8 reviews it; otherwise phase 8 is skipped and the loop continues (see [Qodo repository support](#qodo-repository-support)).
 - The target repo must have at least one commit and an `origin` remote whose URL carries an `owner/repo` (or `group/subgroup/repo`) path so Qodo preflight can identify it. When Qodo supports the repo, the base commit must also be on a remote-tracking branch.
-- The 9 bundled skills in [`skills/`](skills/) (symlinked into `<omp-agent-dir>/skills/` by `./install.sh`; see [Required skills](#required-skills))
-- Go repos: prompts tell the planner and executor to read the repo's `AGENTS.md` and existing standards. The bundled Go/Ginkgo standards are required and override repository style; see [Required skills](#required-skills).
+- Go repos: prompts tell the planner and executor to read the repo's `AGENTS.md` and existing standards. The bundled Go/Ginkgo standards override repository style.
 - `python3` (optional) for `ralph watch` and the auto-opened dashboard window; the loop itself runs without it
 - GNOME Terminal (optional) is the supported window host for the auto-opened dashboard (see [Visual tracking (`ralph watch`)](#visual-tracking-ralph-watch)); `RALPH_WATCH=0` turns it off
 
