@@ -202,7 +202,9 @@ unset STUB_FAIL_PHASE STUB_SKIP_OUTPUT STUB_STOP_AT STUB_NO_DECISION STUB_SLEEP_
 unset STUB_NO_TASKS STUB_NO_MARKER STUB_QODO_AUTH_FAIL STUB_QODO_UNSUPPORTED STUB_PHASE_LOG
 unset STUB_FULLREVIEW_MISSING STUB_FULLREVIEW_BAD STUB_FULLREVIEW_NO_SECTION
 unset RALPH_PHASE_TIMEOUT RALPH_EXECUTE_TIMEOUT RALPH_MAX_COST_USD
-unset RALPH_MODEL_DEFAULT RALPH_MODEL_PLAN RALPH_MODEL_EXECUTE
+unset RALPH_MODEL_DEFAULT RALPH_MODEL_BRAINSTORM RALPH_MODEL_PLAN RALPH_MODEL_PLAN_TESTING \
+      RALPH_MODEL_REVISE RALPH_MODEL_EXECUTE RALPH_MODEL_VERIFY RALPH_MODEL_FULLREVIEW \
+      RALPH_MODEL_QODO RALPH_MODEL_RECEIVE_REVIEW RALPH_MODEL_FIX_PLAN
 export RALPH_WATCH=0
 export COLUMNS=100
 unset NO_COLOR DISPLAY WAYLAND_DISPLAY GT_FAIL
@@ -370,10 +372,20 @@ ck "--from plan: recovers a run whose brainstorm never completed" '[ $rc -eq 0 ]
 fresh
 base=$(git -C "$R" rev-parse HEAD)
 ralph_run
-default_model="enmaas-glm-5-3/rits/thinkingmachines/Inkling-2-Small"
+sonnet_model="anthropic-enmaas/claude-sonnet-5-5"
+gemini_model="openai-enmaas/gemini-4-neon"
 ck "happy: exit 0, complete at iteration 0" '[ $rc -eq 0 ] && [ "$(js .run_status)" = complete ] && [ "$(js .iteration)" = 0 ]'
 ck "happy: phase order includes plan-testing" '[ "$(calls)" = "omp brainstorm 0;omp plan 0;omp plan-testing 0;omp revise 0;omp execute 0;omp verify 0;omp verify 0;omp fullreview 0;omp qodo 0;omp receive-review 0;" ]'
-ck "models: plan uses opus, execute uses glm, others use default" 'grep -qx "omp plan 0 anthropic-enmaas/claude-opus-5" "$STUB_LOG" && grep -qx "omp execute 0 enmaas-glm-5-3/rits/zai-org/glm-5-3" "$STUB_LOG" && [ "$(grep -c " $default_model$" "$STUB_LOG")" -eq 8 ]'
+ck "models: plan opus, execute glm, brainstorm/fullreview/qodo/receive-review sonnet, plan-testing/revise/verify gemini" '
+    grep -qx "omp brainstorm 0 $sonnet_model" "$STUB_LOG" &&
+    grep -qx "omp plan 0 anthropic-enmaas/claude-opus-5" "$STUB_LOG" &&
+    grep -qx "omp plan-testing 0 $gemini_model" "$STUB_LOG" &&
+    grep -qx "omp revise 0 $gemini_model" "$STUB_LOG" &&
+    grep -qx "omp execute 0 enmaas-glm-5-3/rits/zai-org/glm-5-3" "$STUB_LOG" &&
+    [ "$(grep -cx "omp verify 0 $gemini_model" "$STUB_LOG")" -eq 2 ] &&
+    grep -qx "omp fullreview 0 $sonnet_model" "$STUB_LOG" &&
+    grep -qx "omp qodo 0 $sonnet_model" "$STUB_LOG" &&
+    grep -qx "omp receive-review 0 $sonnet_model" "$STUB_LOG"'
 ck "git: base recorded, branch checked out, nothing committed" '[ "$(js .base_commit)" = "$base" ] && [ "$(git -C "$R" branch --show-current)" = ralph/feat ] && [ "$(git -C "$R" rev-parse HEAD)" = "$base" ]'
 ck "artifacts: spec-reviewed, plan, plan-testing, revised, review" '[ -f "$S/spec-reviewed.md" ] && [ -f "$S/plan.md" ] && [ -f "$S/plan-testing.md" ] && [ -f "$S/plan-revised.md" ] && [ -f "$S/iter-0/review.md" ]'
 ck "state: plan-testing complete" '[ "$(js ".phases[\"plan-testing\"].status")" = complete ]'
@@ -382,7 +394,7 @@ ck "state: pending phases carry no timestamps" 'jq -e "(.phases[\"fix-plan\"] | 
 ck "rendered: all prompts substituted" '! grep -q "{{" "$S"/rendered/*.md'
 ck "lock released" '[ ! -e "$S/.lock" ]'
 ck "summary lists needs-discussion" 'grep -q "scope: (is X in scope?)" <<<"$out" && grep -q "Branch:      ralph/feat" <<<"$out"'
-ck "progress: model, tool, and turn lines" 'grep -q "● stub/$default_model" <<<"$out" && grep -q "→ write /stub/brainstorm" <<<"$out" && grep -q "✓ turn: 10 in / 5 out tokens" <<<"$out"'
+ck "progress: model, tool, and turn lines" 'grep -q "● stub/$sonnet_model" <<<"$out" && grep -q "→ write /stub/brainstorm" <<<"$out" && grep -q "✓ turn: 10 in / 5 out tokens" <<<"$out"'
 ck "verify: test-only config generated from test_cmd" 'jq -e ".bash.patterns[0].match == \"go test\" and .bash.patterns[1].match == \"go test *\" and .bash.patterns[2].approval == \"deny\"" "$S/omp/test-only.yml" >/dev/null'
 ck "qodo: preflight artifact written" 'jq -e ".supported == true and .repository == \"example/repo\" and .base_commit == \"$base\"" "$S/iter-0/qodo-preflight.json" >/dev/null'
 ck "execute: early stop allowed, change applied, no extra marker" '[ -f "$R/change-0.txt" ] && [ "$(grep -c "ralph:done" "$S/plan-revised.md")" -eq 1 ]'
@@ -392,8 +404,8 @@ ck "rerun of complete prints summary, no agent calls" '[ $rc -eq 0 ] && grep -q 
 
 # --- model overrides -------------------------------------------------------
 fresh; : > "$STUB_LOG"
-RALPH_MODEL_DEFAULT="x/default" RALPH_MODEL_PLAN="x/plan" RALPH_MODEL_EXECUTE="x/exec" ralph_run
-ck "models: environment overrides apply" 'grep -qx "omp plan 0 x/plan" "$STUB_LOG" && grep -qx "omp execute 0 x/exec" "$STUB_LOG" && [ "$(grep -c " x/default$" "$STUB_LOG")" -eq 8 ]'
+RALPH_MODEL_DEFAULT="x/default" RALPH_MODEL_PLAN="x/plan" RALPH_MODEL_EXECUTE="x/exec" RALPH_MODEL_FULLREVIEW="x/fr" ralph_run
+ck "models: environment overrides apply (phase override beats default)" 'grep -qx "omp plan 0 x/plan" "$STUB_LOG" && grep -qx "omp execute 0 x/exec" "$STUB_LOG" && grep -qx "omp fullreview 0 x/fr" "$STUB_LOG" && [ "$(grep -c " x/default$" "$STUB_LOG")" -eq 7 ]'
 
 # --- qodo preflight --------------------------------------------------------
 fresh; STUB_QODO_UNSUPPORTED=1 ralph_run
@@ -442,7 +454,7 @@ ck "fullreview: personas are verbatim copies of upstream" 'personas_verbatim'
 fresh; : > "$T/fr.log"; STUB_PHASE_LOG="$T/fr.log" ralph_run
 ck "fullreview: one review file per persona, named skill__repo__spec__round" '[ $rc -eq 0 ] && [ "$(ls "$S/fullreview" | sort)" = "$(want_files 1 | sort)" ]'
 ck "fullreview: allocation recorded for the iteration" '[ "$(wc -l < "$S/iter-0/fullreview-slots.tsv")" -eq 10 ] && [ "$(grep "^correctness" "$S/iter-0/fullreview-slots.tsv" | cut -f2)" = "$S/fullreview/correctness__repo__feat__r1.md" ]'
-ck "fullreview: session gets task and wait, the phase model, and its own policy" 'grep -qF "fullreview|$default_model|read,write,edit,bash,grep,glob,task,wait|$S/omp/fullreview.yml" "$T/fr.log"'
+ck "fullreview: session gets task and wait, the phase model, and its own policy" 'grep -qF "fullreview|$sonnet_model|read,write,edit,bash,grep,glob,task,wait|$S/omp/fullreview.yml" "$T/fr.log"'
 ck "fullreview: policy allows read-only git, jq and test_cmd, nothing that mutates" 'jq -e "
     [.bash.patterns[] | select(.approval == \"allow\") | .match] as \$a
     | (\$a | index(\"git diff *\") != null) and (\$a | index(\"git -C * diff *\") != null)
@@ -526,7 +538,7 @@ ck "history: finished phases preserved for the dashboard" '[ "$(jq -r ".history[
 ck "history: timestamps preserved for finished iterations" 'jq -e ".history[0].phases.execute.started_at and .history[0].phases.execute.finished_at and .history[0].phases[\"fix-plan\"].started_at and .history[0].phases[\"fix-plan\"].finished_at" "$ST" >/dev/null'
 ck "history: reset phases drop timestamps" 'jq -e "(.phases[\"fix-plan\"] | has(\"started_at\") or has(\"finished_at\")) | not" "$ST" >/dev/null'
 ck "history: recorded_at is ISO-8601 UTC" '[ "$(jq -r ".history[0].recorded_at" "$ST" | grep -cE "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")" -eq 1 ]'
-ck "fix plan used as next execution plan" 'grep -q "^omp execute 1 " "$STUB_LOG" && grep -q "^omp fix-plan 0 " "$STUB_LOG"'
+ck "fix plan used as next execution plan (and uses gemini)" 'grep -q "^omp execute 1 " "$STUB_LOG" && grep -qx "omp fix-plan 0 $gemini_model" "$STUB_LOG"'
 fresh; STUB_STOP_AT=99 ralph_run
 ck "iteration limit: 10 executes, halted, exit 1" '[ $rc -eq 1 ] && [ "$(grep -c "^omp execute" "$STUB_LOG")" -eq 10 ] && [ "$(js .run_status)" = halted ] && [ "$(js .iteration)" = 9 ]'
 ck "history: ten execution passes record nine rollovers" '[ "$(jq -r ".history | length" "$ST")" = 9 ] && [ "$(jq -r ".history[8].iteration" "$ST")" = 8 ]'
