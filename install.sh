@@ -8,7 +8,8 @@
 #   <prefix>/bin/ralph-watch                         -> bin/ralph-watch
 #   <omp-agent-dir>/commands/ralph.md                -> commands/ralph.md
 #   <omp-agent-dir>/extensions/phase1-max-thinking.js -> extensions/phase1-max-thinking.js
-#   <omp-agent-dir>/skills/{go-coding,ginkgo-testing}-standards (optional, --standards-dir)
+#   <omp-agent-dir>/skills/<skill>                   -> skills/<skill> (9 bundled skills)
+#   <omp-agent-dir>/skills/{go-coding,ginkgo-testing}-standards (optional override, --standards-dir)
 #
 # Environment:
 #   OMP_AGENT_DIR        Default for --omp-agent-dir (fallback: PI_CODING_AGENT_DIR,
@@ -116,8 +117,26 @@ remove_external_link() {
     fi
 }
 
+bundled_skills=(
+    brainstorming
+    writing-plans
+    test-driven-development
+    subagent-driven-development
+    verification-before-completion
+    requesting-code-review
+    receiving-code-review
+    go-coding-standards
+    ginkgo-testing-standards
+)
 standards_skills=(go-coding-standards ginkgo-testing-standards)
 standards_target_dir="$omp_agent_dir/skills"
+
+is_standards_skill() {
+    case "$1" in
+        go-coding-standards|ginkgo-testing-standards) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 # Symlink required standards skills from $standards_dir after verifying SKILL.md exists.
 install_standards() {
@@ -146,10 +165,14 @@ if [ "$uninstall" -eq 1 ]; then
     remove_link "$watch_link" "$watch_target" || status=1
     remove_link "$command_link" "$command_target" || status=1
     remove_link "$extension_link" "$extension_target" || status=1
+    for skill in "${bundled_skills[@]}"; do
+        if [ -n "$standards_dir" ] && is_standards_skill "$skill"; then
+            continue
+        fi
+        remove_link "$standards_target_dir/$skill" "$clone/skills/$skill" || status=1
+    done
     if [ -n "$standards_dir" ]; then
         remove_standards || status=1
-    elif [ -e "$standards_target_dir/go-coding-standards" ] || [ -e "$standards_target_dir/ginkgo-testing-standards" ]; then
-        echo "NOTE: standards skills were left in $standards_target_dir; pass --standards-dir to remove them." >&2
     fi
     exit "$status"
 fi
@@ -159,7 +182,7 @@ declare -A urls=(
     [just]="https://github.com/casey/just#installation"
     [jq]="https://jqlang.org/download/"
     [git]="https://git-scm.com/downloads"
-    [qodo]="https://www.qodo.ai/"
+    [qodo]="https://docs.qodo.ai/agentic-toolbox/cli"
 )
 missing=0
 for bin in omp just jq git qodo; do
@@ -187,10 +210,15 @@ install_link "$watch_link" "$watch_target"
 install_link "$command_link" "$command_target"
 install_link "$extension_link" "$extension_target"
 
+for skill in "${bundled_skills[@]}"; do
+    if [ -n "$standards_dir" ] && is_standards_skill "$skill"; then
+        continue
+    fi
+    install_link "$standards_target_dir/$skill" "$clone/skills/$skill"
+done
+
 if [ -n "$standards_dir" ]; then
     install_standards
-else
-    echo "Install the required skills with: omp plugin install infra-superpowers@konflux-infra-marketplace"
 fi
 
 case ":$PATH:" in

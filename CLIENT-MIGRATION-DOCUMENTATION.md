@@ -91,7 +91,7 @@ Split `lib/agent.sh` into generic helpers (Qodo preflight, `ralph_wants_interact
 
 All 10 templates reference `skill://<name>` (an `omp`-only URI scheme) and `skill://test-driven-development/references/test-quality.md`.
 
-1. Add `RALPH_SKILLS_DIR` (optional env var pointing at a directory containing `<skill-name>/SKILL.md`, e.g., a clone of `infra_superpowers/skills/`).
+1. Add `RALPH_SKILLS_DIR` (defaults to `"$RALPH_INSTALL_DIR/skills"`, where the 9 required skills are bundled).
 2. Add a backend helper `ralph_backend_skill_ref <skill> [subpath]`:
    - `omp`: prints `skill://<skill>` (or `skill://<skill>/<subpath>`).
    - File-based backends (Pi, OpenCode, Claude Code, Codex): prints `"$RALPH_SKILLS_DIR/<skill>/SKILL.md"` (or `"$RALPH_SKILLS_DIR/<skill>/<subpath>"`), failing fast if the file does not exist.
@@ -127,7 +127,7 @@ pi --list-models
 
 #### Step 2 — Install Skills and `/ralph` Prompt Template
 
-1. Pass `--skill /path/to/infra_superpowers/skills` on every `pi` invocation (or symlink into `~/.pi/agent/skills/`).
+1. Pass `--skill "$RALPH_INSTALL_DIR/skills"` on every `pi` invocation (or symlink `skills/*` into `~/.pi/agent/skills/`).
 2. Symlink `commands/ralph.md` into `~/.pi/agent/prompts/ralph.md` (Pi loads slash prompt templates from `prompts/` or via `--prompt-template <path>`). Remove the `phase1-max-thinking` note and instruct the user to run with `--thinking max`.
 
 #### Step 3 — Implement `lib/backends/pi.sh`
@@ -166,7 +166,7 @@ pi --list-models
    )
    [ "$thinking" = max ] && args+=(--thinking max)
    [ -n "$policy_file" ] && args+=(--extension "$policy_file")
-   [ -n "${RALPH_SKILLS_DIR:-}" ] && args+=(--skill "$RALPH_SKILLS_DIR")
+   args+=(--skill "${RALPH_SKILLS_DIR:-$RALPH_INSTALL_DIR/skills}")
 
    (
      cd "$(ralph_get repo_dir)" &&
@@ -180,7 +180,7 @@ pi --list-models
    (
      cd "$(ralph_get repo_dir)" &&
      pi --model "$model" --thinking max --tools "$pi_tools" \
-       ${RALPH_SKILLS_DIR:+--skill "$RALPH_SKILLS_DIR"} \
+       --skill "${RALPH_SKILLS_DIR:-$RALPH_INSTALL_DIR/skills}" \
        "$(cat "$rendered")"
    )
    ralph_require_output "$out"
@@ -196,8 +196,8 @@ pi --list-models
 
 ```bash
 pi --list-models
-RALPH_BACKEND=pi RALPH_SKILLS_DIR=/path/to/skills ralph prepare path/to/spec.md
-RALPH_BACKEND=pi RALPH_SKILLS_DIR=/path/to/skills ralph path/to/spec.md
+RALPH_BACKEND=pi ralph prepare path/to/spec.md
+RALPH_BACKEND=pi ralph path/to/spec.md
 /usr/bin/bash tests/regress.sh --backend pi
 ```
 
@@ -259,7 +259,7 @@ opencode models
 
    ```jsonc
    {
-     "skills": ["/path/to/infra_superpowers/skills"]
+     "skills": ["/path/to/ralphs-loop/skills"]
    }
    ```
 
@@ -364,8 +364,8 @@ opencode models
 
 ```bash
 opencode models
-RALPH_BACKEND=opencode RALPH_SKILLS_DIR=/path/to/skills ralph prepare path/to/spec.md
-RALPH_BACKEND=opencode RALPH_SKILLS_DIR=/path/to/skills ralph path/to/spec.md
+RALPH_BACKEND=opencode ralph prepare path/to/spec.md
+RALPH_BACKEND=opencode ralph path/to/spec.md
 /usr/bin/bash tests/regress.sh --backend opencode
 ```
 
@@ -387,7 +387,7 @@ claude -p --model claude-sonnet-5-5 --no-session-persistence "reply with OK"
 
 #### Step 2 — Install Skills and `/ralph` Command
 
-1. Load skills either by passing `--plugin-dir /path/to/infra_superpowers` on every `claude` invocation or installing the plugin in `~/.claude/`.
+1. Symlink the bundled `skills/*` directories into `~/.claude/skills/` (or let `lib/render.sh` pass their exact `$RALPH_INSTALL_DIR/skills/<name>/SKILL.md` paths in the rendered prompt).
 2. Copy `commands/ralph.md` to `~/.claude/commands/ralph.md`, replacing the `phase1-max-thinking` note with `/effort max` (or `claude --effort max`).
 
 #### Step 3 — Implement `lib/backends/claude.sh`
@@ -447,7 +447,7 @@ claude -p --model claude-sonnet-5-5 --no-session-persistence "reply with OK"
    )
    [ "$thinking" = max ] && args+=(--effort max)
    [ -n "${RALPH_MAX_COST_USD:-}" ] && args+=(--max-budget-usd "$RALPH_MAX_COST_USD")
-   [ -n "${RALPH_CLAUDE_PLUGIN_DIR:-}" ] && args+=(--plugin-dir "$RALPH_CLAUDE_PLUGIN_DIR")
+   args+=(--add-dir "${RALPH_SKILLS_DIR:-$RALPH_INSTALL_DIR/skills}")
 
    (
      cd "$(ralph_get repo_dir)" &&
@@ -483,7 +483,7 @@ claude -p --model claude-sonnet-5-5 --no-session-persistence "reply with OK"
 
 ```bash
 claude -p --model claude-sonnet-5-5 --no-session-persistence --output-format stream-json --verbose "echo ok" | head -n 5
-RALPH_BACKEND=claude RALPH_SKILLS_DIR=/path/to/skills ralph path/to/spec.md
+RALPH_BACKEND=claude ralph path/to/spec.md
 /usr/bin/bash tests/regress.sh --backend claude
 ```
 
@@ -544,7 +544,7 @@ codex exec --ephemeral --json -m gemini-4-neon "reply with OK"
 
 ```bash
 codex exec --ephemeral --json -C . -m gemini-4-neon "reply with OK"
-RALPH_BACKEND=codex RALPH_SKILLS_DIR=/path/to/skills ralph path/to/spec.md
+RALPH_BACKEND=codex ralph path/to/spec.md
 /usr/bin/bash tests/regress.sh --backend codex
 ```
 

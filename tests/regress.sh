@@ -194,7 +194,7 @@ chmod +x "$T/stubs/"*
 PREFIX="$T/prefix"
 OMPDIR="$T/omp-agent"
 out=$(PATH="$T/stubs:$SYSPATH" "$CLONE/install.sh" --prefix "$PREFIX" --omp-agent-dir "$OMPDIR" 2>&1); rc=$?
-ck "install: bin and /ralph symlinks created" '[ $rc -eq 0 ] && [ -L "$PREFIX/bin/ralph" ] && [ -L "$OMPDIR/commands/ralph.md" ] && [ -L "$OMPDIR/extensions/phase1-max-thinking.js" ]'
+ck "install: bin, /ralph, extension, and bundled skills symlinks created" '[ $rc -eq 0 ] && [ -L "$PREFIX/bin/ralph" ] && [ -L "$OMPDIR/commands/ralph.md" ] && [ -L "$OMPDIR/extensions/phase1-max-thinking.js" ] && [ -L "$OMPDIR/skills/brainstorming" ] && [ -L "$OMPDIR/skills/go-coding-standards" ] && [ "$(ls -1 "$OMPDIR/skills" | wc -l)" -eq 9 ]'
 ck "install: ralph-watch symlink points into the clone" '[ -L "$PREFIX/bin/ralph-watch" ] && [ "$(readlink "$PREFIX/bin/ralph-watch")" = "$CLONE/bin/ralph-watch" ]'
 export PATH="$T/stubs:$PREFIX/bin:$SYSPATH"
 export STUB_LOG="$T/calls.log"
@@ -1395,7 +1395,7 @@ mkdir -p "$T/p3/bin"; echo foreign > "$T/p3/bin/ralph"
 out=$("$CLONE/install.sh" --prefix "$T/p3" --omp-agent-dir "$T/oa3" 2>&1); rc=$?
 ck "install: refuses to overwrite foreign ralph" '[ $rc -eq 1 ] && [ "$(cat "$T/p3/bin/ralph")" = foreign ]'
 out=$("$CLONE/install.sh" --prefix "$PREFIX" --omp-agent-dir "$OMPDIR" --uninstall 2>&1); rc=$?
-ck "uninstall: removes every own symlink" '[ $rc -eq 0 ] && [ ! -e "$PREFIX/bin/ralph" ] && [ ! -e "$OMPDIR/commands/ralph.md" ] && [ ! -e "$OMPDIR/extensions/phase1-max-thinking.js" ]'
+ck "uninstall: removes every own symlink" '[ $rc -eq 0 ] && [ ! -e "$PREFIX/bin/ralph" ] && [ ! -e "$OMPDIR/commands/ralph.md" ] && [ ! -e "$OMPDIR/extensions/phase1-max-thinking.js" ] && [ ! -e "$OMPDIR/skills/brainstorming" ] && [ ! -e "$OMPDIR/skills/go-coding-standards" ]'
 mkdir -p "$T/standards/go-coding-standards" "$T/standards/ginkgo-testing-standards"
 printf '# Go\n' > "$T/standards/go-coding-standards/SKILL.md"
 printf '# Ginkgo\n' > "$T/standards/ginkgo-testing-standards/SKILL.md"
