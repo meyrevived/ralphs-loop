@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
-# state.json access. Requires RALPH_STATE_FILE.
+# state.json persistence, phase lifecycle transitions, iteration rollover, and
+# derived artifact path resolution.
+# Requires env var: RALPH_STATE_FILE (path to <spec_dir>/state.json; read by all
+# helpers except ralph_utc_now and ralph_require_phase).
+# Defines globals: PHASE_ORDER (all 10 phases) and LOOP_PHASES (the 6 phases
+# repeated per iteration). Both arrays are mirrored in bin/ralph-watch.
 
 PHASE_ORDER=("brainstorm" "plan" "plan-testing" "revise" "execute" "verify" "fullreview" "qodo" "receive-review" "fix-plan")
 LOOP_PHASES=("execute" "verify" "fullreview" "qodo" "receive-review" "fix-plan")
 
-# Initialize a fresh state.json for a new run. Takes spec path, repo dir, work dir,
-# spec dir, branch name, and base commit. Writes the full initial state, including
-# an empty history array that ralph_start_iteration appends to per iteration.
+# ralph_init_state <spec> <repo> <work> <sdir> <branch> <base>
+# Creates or overwrites $RALPH_STATE_FILE with a fresh initial state:
+# iteration 0, run_status "active", current_phase "brainstorm", all 10 phases
+# "pending", and an empty history array (populated by ralph_start_iteration).
+# test_cmd is not initialized here; justfile writes it via ralph_set on every
+# run so spec edits take effect on resume.
 ralph_init_state() {
     local spec="$1" repo="$2" work="$3" sdir="$4" branch="$5" base="$6"
     # jq --arg escapes quotes/backslashes in user-supplied values
@@ -37,20 +45,30 @@ ralph_init_state() {
     }' > "$RALPH_STATE_FILE"
 }
 
+# ralph_get <dot.path>
+# Prints the value at dot-separated key path <dot.path> via jq -r ("null" if absent).
 ralph_get() {
     jq -r --arg k "$1" 'getpath($k | split("."))' "$RALPH_STATE_FILE"
 }
 
+# ralph_jq_update <jq args...>
+# Applies a jq filter to $RALPH_STATE_FILE via a sibling temp file and atomic mv.
+# Replacing the file changes its inode on every write, which bin/ralph-watch uses
+# for change detection.
 ralph_jq_update() {
     local tmp
     tmp=$(mktemp "$RALPH_STATE_FILE.XXXXXX")
     jq "$@" "$RALPH_STATE_FILE" > "$tmp" && mv "$tmp" "$RALPH_STATE_FILE"
 }
 
+# ralph_set <dot.path> <value>
+# Sets dot-separated key path <dot.path> to JSON string <value> in $RALPH_STATE_FILE.
 ralph_set() {
     ralph_jq_update --arg k "$1" --arg v "$2" 'setpath($k | split("."); $v)'
 }
 
+# ralph_phase_status <phase>
+# Prints .phases[<phase>].status from $RALPH_STATE_FILE ("null" if absent).
 ralph_phase_status() {
     jq -r --arg p "$1" '.phases[$p].status' "$RALPH_STATE_FILE"
 }
@@ -60,9 +78,12 @@ ralph_utc_now() {
     date -u +%Y-%m-%dT%H:%M:%SZ
 }
 
-# Set a phase status and maintain its timestamps: running records started_at and
-# clears finished_at, a terminal status records finished_at, and pending clears
-# both. A rerun therefore replaces the previous attempt's timestamps.
+# ralph_set_phase <phase> <status>
+# Validates <phase> (exiting 1 if unknown), sets .current_phase to <phase>, and
+# updates .phases[<phase>] status and timestamps: running sets started_at and
+# clears finished_at; complete|failed|skipped sets finished_at (preserving
+# started_at); pending resets the phase object and clears both timestamps; any
+# other status updates only status. A rerun replaces the prior attempt's timestamps.
 ralph_set_phase() {
     ralph_require_phase "$1"
     local phase="$1" status="$2" now
@@ -83,11 +104,17 @@ ralph_set_phase() {
     esac
 }
 
+# ralph_fail_running_phases
+# Marks every phase currently in status "running" as "failed" with finished_at
+# set to current UTC time. Used on INT/TERM and when resuming after an unclean exit.
 ralph_fail_running_phases() {
     ralph_jq_update --arg t "$(ralph_utc_now)" \
         '.phases |= map_values(if .status == "running" then .status = "failed" | .finished_at = $t else . end)'
 }
 
+# ralph_require_phase <phase>
+# Succeeds if <phase> is in PHASE_ORDER; otherwise prints an error to stderr and
+# terminates the shell with exit 1 (not return 1).
 ralph_require_phase() {
     local phase="$1" p
     for p in "${PHASE_ORDER[@]}"; do
@@ -99,9 +126,10 @@ ralph_require_phase() {
     exit 1
 }
 
-# Begin the next loop iteration: archive the finished iteration's phase statuses
-# and timestamps into history, increment the iteration counter, and reset loop
-# phases to pending without timestamps.
+# ralph_start_iteration
+# Begins the next loop iteration: archives the finished iteration's phase
+# statuses and timestamps into .history, increments .iteration, sets
+# .current_phase to "execute", and resets LOOP_PHASES to pending without timestamps.
 ralph_start_iteration() {
     local p
     # Dashboard-only: the loop never reads history back. Captured before the reset so the
@@ -116,7 +144,11 @@ ralph_start_iteration() {
     done
 }
 
-# Absolute artifact paths, derived from state
+# ralph_path <key>
+# Prints the absolute path for a symbolic artifact key derived from spec_dir,
+# iteration, and work_dir in $RALPH_STATE_FILE, or returns 1 for an unknown key.
+# Note: exec_plan resolves to plan-revised.md on iteration 0 and
+# iter-<iteration - 1>/fix-plan.md afterwards (mirrored in bin/ralph-watch).
 ralph_path() {
     local sdir iter
     sdir=$(ralph_get spec_dir)

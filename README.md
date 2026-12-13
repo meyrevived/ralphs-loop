@@ -1,14 +1,16 @@
 # Ralph's Loop
 
-`/ralph <spec.md>` (or `ralph <spec.md>`) turns a spec into reviewed, tested code changes in a git repo. A deterministic shell state machine drives the loop; each phase is a headless omp session with a pinned model. Claude Opus 5 writes the implementation plan, GLM-5-3 executes, and the result is reviewed twice: by ten persona subagents (the full review) and by Qodo. Ralph never commits.
+A spec walks into a shell state machine; ten phases later, reviewed, tested code changes walk out — and Ralph still refuses to run `git commit` on principle.
+
+Enough *schmaltz* — here are the *tachles*: `/ralph <spec.md>` (or `ralph <spec.md>`) drives a deterministic bash loop around `omp`. Phase 1 is interactive by default, and phases 2–10 run as headless `omp` sessions with pinned models. Claude Opus 5 writes the implementation plan, GLM-5-3 executes, and the result gets checked task by task, grilled by ten reviewer personas (the full review), and audited by Qodo. You get a clean diff to inspect; Ralph never touches your commit history.
 
 ## 1. What it does
 
-Ten phases. Every phase is a headless omp session with a pinned model; the shell state machine owns ordering, resume, locking, and the iteration limit.
+Ten phases, zero improvisation. Phase 1 runs interactively by default (in the invoking session under `/ralph`, or in an interactive `omp` terminal session under `ralph`); phases 2–10 and headless phase 1 run as headless `omp -p` sessions with pinned models. The shell state machine owns ordering, resume, locking, and the iteration limit — built like my nephew Doron from Israel: calm under pressure, impossible to rattle, and constitutionally incapable of hallucinating a Phase 11.
 
 | #   | Phase          | Model                         | Output                                                        |
 | --- | -------------- | ----------------------------- | ------------------------------------------------------------- |
-| 1   | brainstorm     | Inkling 2 Small (interactive) | `spec-reviewed.md` — goals, requirements, edge cases, tests   |
+| 1   | brainstorm     | Inkling 2 Small (CLI) / invoking session (`/ralph`) | `spec-reviewed.md` — goals, requirements, edge cases, tests   |
 | 2   | plan           | Claude Opus 5                 | `plan.md` — implementation tasks only                         |
 | 3   | plan-testing   | Inkling 2 Small               | `plan-testing.md` — test tasks; the only source of test scope |
 | 4   | revise         | Inkling 2 Small               | `plan-revised.md` — merged, executor-ready tasks              |
@@ -19,16 +21,16 @@ Ten phases. Every phase is a headless omp session with a pinned model; the shell
 | 9   | receive-review | Inkling 2 Small               | verdicts + `**Loop decision:** STOP\|CONTINUE`                |
 | 10  | fix-plan       | Inkling 2 Small               | `iter-N/fix-plan.md` (next iteration's execution plan)        |
 
-```
+```text
 brainstorm → plan → plan-testing → revise → ┌─ execute → verify → fullreview → qodo → receive-review ─┐
                                              │                                                         │
                                              └── fix-plan ◄── CONTINUE                  STOP ──► complete
                                                    (iteration 9 + CONTINUE ──► halted)
 ```
 
-**Test scope is fixed in `plan-testing`.** Implementation tasks in `plan.md` do not specify tests. `plan-testing` inspects the repository's real test layers (unit, integration, e2e, ...) and writes test tasks with exact cases in pseudo-code. It audits the existing tests that touch the changed code and plans **additive extensions** to those files when the new code adds cases (new table rows, `When`/`It` cases, parameterized cases, fixtures, or e2e scenarios), as well as new test files where no suite exists. `revise` copies those tasks into the executable plan; `execute` may not invent tests. No later phase may add test coverage: a fix may correct a provably wrong test, but new coverage requires a human decision and a new plan-testing pass.
+**Test scope is fixed in `plan-testing`.** Implementation tasks in `plan.md` do not specify tests. `plan-testing` inspects the repository's real test layers (unit, integration, e2e, ...) and writes test tasks with exact cases in pseudo-code. It audits the existing tests that touch the changed code and plans **additive extensions** to those files when the new code adds cases (new table rows, `When`/`It` cases, parameterized cases, fixtures, or e2e scenarios), as well as new test files where no suite exists. `revise` copies those tasks into the executable plan; `execute` may not invent tests (an executor writing its own exam is how you get `assert True` and a gold star). No later phase may add test coverage: a fix may correct a provably wrong test, but new coverage requires a human decision (either a new `plan-testing` pass or an explicit `## Human-approved follow-up` section in the review and test plan).
 
-**Spec fidelity gates.** `revise`, `verify`, and `fix-plan` must build a goal-by-goal table against `spec-reviewed.md`, prove each goal is met, and report scope creep. `verify` and `receive-review` also audit tests against `plan-testing` and flag invented, weakened, or wrong-layer tests.
+**Spec fidelity gates.** Think of these as a polite but relentless *nudnik* with a clipboard: `revise`, `verify`, `receive-review`, and `fix-plan` must build a goal-by-goal table against `spec-reviewed.md`, prove each goal is met, and report scope creep (`plan` also ends with a spec coverage table). `verify` and `receive-review` audit tests against `plan-testing` and flag invented, weakened, or wrong-layer tests.
 
 ### 1.1 Required `infra-superpowers` skills
 
@@ -38,7 +40,7 @@ Every phase prompt names the skills it must read under **Required skills** and s
 |---|---|---|
 | 1 brainstorm | `brainstorming` | `docs/superpowers/specs/` path, invoking `writing-plans`, questions in a headless run |
 | 2 plan | `writing-plans`; `go-coding-standards` / `ginkgo-testing-standards` when applicable | complete code in every step, tests/TDD inside the plan, `docs/superpowers/plans/` path, execution handoff |
-| 3 plan-testing | `test-driven-development` + `references/test-quality.md`; `ginkgo-testing-standards`; `go-coding-standards` | RED-GREEN order; this phase defines test scope |
+| 3 plan-testing | `test-driven-development` + `references/test-quality.md`; `ginkgo-testing-standards` / `go-coding-standards` when applicable | RED-GREEN order; this phase defines test scope |
 | 4 revise | `writing-plans`; `go-coding-standards` / `ginkgo-testing-standards` when applicable | complete code, new tests, `docs/superpowers/plans/` path, execution handoff |
 | 5 execute | `subagent-driven-development`, `test-driven-development`, `verification-before-completion`; `go-coding-standards` / `ginkgo-testing-standards` when applicable | RED-GREEN order, git worktrees, `.superpowers/` ledger and per-task reviewer subagents, asking a human, committing; one sequential implementer subagent per task, reviews deferred to phase 6 |
 | 6 verify | `verification-before-completion`, `requesting-code-review`, `test-driven-development/references/test-quality.md`; the Go/Ginkgo standards when applicable | fixing anything; this phase verifies and reports |
@@ -55,11 +57,11 @@ omp plugin list          # confirm the version
 omp skill list           # confirm the skills are visible
 ```
 
-Marketplace plugins under `~/.omp/plugins` load by default in every session, including the headless `omp -p` phase sessions. No `claude-plugins` source or custom skills directory is involved. `--standards-dir` remains available as an explicit fallback for sessions started with skills or plugins disabled; with the plugin installed it is unnecessary.
+Marketplace plugins under `~/.omp/plugins` load by default in every session, including the headless `omp -p` phase sessions. No `claude-plugins` source or custom skills directory is involved. `./install.sh --standards-dir` remains available as an explicit fallback for sessions started with skills or plugins disabled; with the plugin installed it is unnecessary.
 
 ### 1.2 Reasoning effort and delegation
 
-omp magic keywords are standalone lowercase prose words. They are turn-scoped, so a template gets one per file: placement inside the file does not narrow the effect, and a word inside backticks or a code block does not fire at all.
+`omp` magic keywords are standalone lowercase prose words — picky little creatures. They are turn-scoped, so a template gets one per file: placement inside the file does not narrow the effect, and putting the word inside backticks or a code block does *gornisht*.
 
 - `ultrathink`: adds a hidden multi-step reasoning notice and, when thinking is `auto`, resolves the turn to the highest effort the model exposes (`max`, or the nearest level below it). Phases 2-4, 6, 9 and 10 run with `--thinking auto` so the keyword binds. Phase 1 runs with `auto` too, plus the `phase1-max-thinking` extension: `auto` re-resolves on every user turn, and a human answer carries no keyword, so the extension appends `ultrathink` to each phase-1 submission. Every turn then resolves to the model's ceiling while `auto` stays configured. `install.sh` links that extension into the agent directory, where omp discovers it in every session; it acts only on phase-1 prompts, never rewrites slash commands, and drops the phase-1 flag when `spec-reviewed.md` is written or `ralph ... --from plan` starts.
 - `workflowz`: adds the deterministic subagent contract, and omp injects its notice **only** when `eval` and `task` are enabled. `plan-testing` enables both: the repository audit fans out to one worker per implementation task and one per testing layer, and the parent remains the only writer of `plan-testing.md`.
@@ -81,9 +83,9 @@ omp magic keywords are standalone lowercase prose words. They are turn-scoped, s
 
 ### 1.3 Full review (phase 7)
 
-Phase 7 runs ten reviewer personas against every change since the base commit (`git diff <base>` plus untracked files): correctness, security, security-triage, intent-coherence, style-conventions, docs-currency, cross-repo-contracts, user-experience, risk-assessment, and the challenger. The definitions are vendored in `fullreview/personas/`: verbatim copies of `skills/pr-review/sub-agents/*.md` from [fullsend-ai/agents](https://github.com/fullsend-ai/agents) at `e09a6458` (see `fullreview/README.md`). Nothing is fetched at install or run time.
+If one code reviewer wasn't enough *tsuris* for you, Phase 7 brings ten: correctness, security, security-triage, intent-coherence, style-conventions, docs-currency, cross-repo-contracts, user-experience, risk-assessment, and the challenger. They inspect every change since the base commit (`git diff <base>` plus untracked files). The definitions are vendored in `fullreview/personas/`: verbatim copies of `skills/pr-review/sub-agents/*.md` from [fullsend-ai/agents](https://github.com/fullsend-ai/agents) at `e09a6458` (see `fullreview/README.md`). Nothing is fetched at install or run time.
 
-The phase session only orchestrates. It writes a target brief from the reviewed spec and the executed plan, spawns nine personas in parallel as default `task` agents, `wait`s for them, then spawns the challenger over their review files. Every subagent inherits the phase model (`RALPH_MODEL_DEFAULT`); unlike upstream, no persona pins a model of its own. The challenger keeps, downgrades, or discards each finding and merges duplicates. Its survivors are appended to `iter-N/review.md` under `## Phase 7: Full Review`, in the same `### Finding` format as the other review phases with severities mapped (`critical` stays `critical`; `high` and `medium` become `important`; `low` and `info` become `minor`), so phase 9 validates them like any other finding. Discarded findings appear in a table, not as findings.
+The phase session only orchestrates. It writes a target brief from the reviewed spec and the executed plan, spawns nine personas in parallel as default `task` agents, `wait`s for them, then unleashes the challenger over their review files — like a family Passover dinner where nine relatives air their grievances and one ruthless skeptic throws out the *narishkeit* until only the real issues remain. Every subagent inherits the phase model (`RALPH_MODEL_DEFAULT`); unlike upstream, no persona pins a model of its own. The challenger keeps, downgrades, or discards each finding and merges duplicates. Its survivors are appended to `iter-N/review.md` under `## Phase 7: Full Review`, in the same `### Finding` format as the other review phases with severities mapped (`critical` stays `critical`; `high` and `medium` become `important`; `low` and `info` become `minor`), so phase 9 validates them like any other finding (if the challenger does not complete, wave-1 findings are appended marked `not adjudicated`). Discarded findings appear in a table, not as findings.
 
 **Files.** The shell allocates the ten paths before the session starts, so the model never picks a name or counts a round: `<spec dir>/fullreview/<skill>__<repo>__<spec>__r<N>.md`, where `N` is how many times that skill has reviewed that repo for that spec. Iteration 0 is `r1`, iteration 1 is `r2`, and a rerun after a failure takes the next number. The allocation for an iteration is recorded in `iter-N/fullreview-slots.tsv`.
 
@@ -93,29 +95,35 @@ The phase session only orchestrates. It writes a target brief from the reviewed 
 
 **Not a pull request.** The personas were written for PR review. The phase tells them there is no PR, to judge from the change set and the spec, and to report any signal they lack (PR metadata, the scripts `risk-assessment` mentions) under Coverage.
 
-**Cost.** Ten subagents per iteration, and the phase runs every iteration (up to ten). There is no switch to turn it off.
+**Cost.** Ten subagents per iteration, and the phase runs every iteration (up to ten). There is no switch to turn it off. Yes, that can be a hundred reviewer sessions on a stubborn spec — budget accordingly, or start rehearsing your speech to finance.
 
 ## 2. Prerequisites
 
+Before you fire up `ralph` with the *chutzpah* of someone who never reads requirements, make sure these are in place (otherwise it fails faster than my cousin Shlomo's 2021 artisanal-pickle NFT startup):
+
 - `omp` (oh-my-pi), `just`, `jq`, `git`
-- Qodo CLI, logged in (`qodo login`), with access to the target repository
-- The target repo must have an `origin` remote; Qodo clones the base commit from it
+- Qodo CLI, logged in (`qodo login`). If the account can access the target repository, phase 8 reviews it; otherwise phase 8 is skipped and the loop continues (section 8).
+- The target repo must have at least one commit and an `origin` remote whose URL carries an `owner/repo` (or `group/subgroup/repo`) path so Qodo preflight can identify it. When Qodo supports the repo, the base commit must also be on a remote-tracking branch.
 - The `infra-superpowers` plugin installed in omp (section 1.1); every phase requires the skills it names
 - Go repos: prompts tell the planner and executor to read the repo's `AGENTS.md` and existing standards. The Go/Ginkgo standards from the plugin are required and override repository style; see 1.1.
-- `python3` for `ralph watch` and the auto-opened dashboard window; the loop itself runs without it
-- GNOME Terminal is the supported window host for the auto-opened dashboard (see 4.1); `RALPH_WATCH=0` turns it off
+- `python3` (optional) for `ralph watch` and the auto-opened dashboard window; the loop itself runs without it
+- GNOME Terminal (optional) is the supported window host for the auto-opened dashboard (see 4.1); `RALPH_WATCH=0` turns it off
 
-`install.sh` checks the binaries and prints install URLs for missing ones. It installs nothing else.
+`install.sh` checks required binaries (`omp`, `just`, `jq`, `git`, `qodo`), warns on missing optional ones (`python3`, `gnome-terminal`), and prints install URLs for any that are missing. It creates only the symlinks in section 3 and installs no packages or plugins.
 
 ## 3. Install and update
 
 ```bash
 git clone <this repo> ~/anywhere/ralphs-loop
 cd ~/anywhere/ralphs-loop
-./install.sh                 # ~/.local/bin/ralph + ~/.omp/agent/commands/ralph.md
-./install.sh --prefix /opt   # bin/ralph into /opt/bin
-./install.sh --omp-agent-dir ~/.omp/agent   # explicit omp command dir
+./install.sh                                # symlinks ralph, ralph-watch, commands/ralph.md, extensions/phase1-max-thinking.js
+./install.sh --prefix /opt                  # installs ralph and ralph-watch into /opt/bin (default: ~/.local/bin)
+./install.sh --omp-agent-dir ~/.omp/agent   # explicit omp agent dir for commands/ and extensions/
 ```
+
+By default `./install.sh` creates four symlinks into the clone:
+- `~/.local/bin/ralph` and `~/.local/bin/ralph-watch` (ensure `<prefix>/bin` is on `PATH`)
+- `~/.omp/agent/commands/ralph.md` and `~/.omp/agent/extensions/phase1-max-thinking.js`
 
 Install the required skills once per omp user:
 
@@ -123,13 +131,13 @@ Install the required skills once per omp user:
 omp plugin install infra-superpowers@konflux-infra-marketplace
 ```
 
-`--standards-dir` remains as an explicit fallback for sessions with plugins disabled; it symlinks `go-coding-standards` and `ginkgo-testing-standards` into `<omp-agent-dir>/skills`. With the plugin installed, the phase sessions load all required skills from the plugin and `--standards-dir` is unnecessary.
+`./install.sh --standards-dir DIR` remains as an explicit fallback for sessions with plugins disabled; it symlinks `go-coding-standards` and `ginkgo-testing-standards` from `DIR` into `<omp-agent-dir>/skills`. With the plugin installed, the phase sessions load all required skills from the plugin and `--standards-dir` is unnecessary.
 
-Update: `git pull` in the clone, then `omp plugin upgrade infra-superpowers@konflux-infra-marketplace`. Uninstall: `./install.sh --uninstall` removes the symlinks only if they point into this clone; remove the plugin with `omp plugin uninstall infra-superpowers@konflux-infra-marketplace`.
+Update: `git pull` in the clone, then `omp plugin upgrade infra-superpowers@konflux-infra-marketplace`. Uninstall: `./install.sh --uninstall` (pass matching `--prefix`, `--omp-agent-dir`, and `--standards-dir` if non-default paths were used) removes the symlinks only if they point into this clone (or `--standards-dir`); remove the plugin with `omp plugin uninstall infra-superpowers@konflux-infra-marketplace`.
 
 Restart omp after installing: command directories are not watched continuously, so `/ralph` is discovered at the next command refresh, and the phase-1 extension is discovered at session start.
 
-Named omp profiles use a different agent dir; pass `--omp-agent-dir ~/.omp/profiles/<name>/agent` or set `OMP_AGENT_DIR`.
+Named omp profiles use a different agent dir; pass `--omp-agent-dir ~/.omp/profiles/<name>/agent` or set `OMP_AGENT_DIR` (falls back to `PI_CODING_AGENT_DIR`, then `~/.omp/agent`).
 
 ## 4. Usage
 
@@ -145,17 +153,17 @@ Outside omp:
 
 ```bash
 ralph path/to/spec.md              # phase 1 opens an interactive omp session in your terminal
-ralph path/to/spec.md --from plan  # skip phase 1; requires an existing spec-reviewed.md
-ralph prepare path/to/spec.md      # render the phase 1 prompt and print its paths; creates nothing
+ralph path/to/spec.md --from plan  # skip phase 1; requires an existing spec-reviewed.md (also accepts --from=plan or --from brainstorm)
+ralph prepare path/to/spec.md      # render the phase 1 prompt and print its paths; creates no branch, lock, or state
 ```
 
-The phase 1 session is interactive when stdin and stdout are a terminal. Set `RALPH_INTERACTIVE=0` to force the headless variant, or `=1` to force the interactive one — headless runs record ambiguity under **Assumptions** / **Open questions** instead of asking. The `/ralph` command always runs phase 1 in the invoking session, where there is no terminal to hand to a nested session.
+In CLI interactive mode, exit the interactive `omp` session after `spec-reviewed.md` is written and the loop continues automatically at phase 2. The phase 1 session is interactive when stdin and stdout are a terminal. Set `RALPH_INTERACTIVE=0` (`no`/`false`) to force the headless variant, or `=1` (`yes`/`true`) to force the interactive one — headless runs record ambiguity under **Assumptions** / **Open questions** instead of asking. The `/ralph` command always runs phase 1 in the invoking session, where there is no terminal to hand to a nested session.
 
-The command runs `ralph` with the bash tool's `timeout: 0`, so the loop is not killed by the 300 s tool default. Run it from anywhere; a relative `repo:` in the spec resolves against the spec file's directory.
+The `/ralph` command runs `ralph` with the bash tool's `timeout: 0`, so the loop is not killed by the 300 s tool default. Run it from anywhere; a relative `repo:` in the spec resolves against the spec file's directory.
 
 Recommended layout:
 
-```
+```text
 ~/Desktop/Work/Konflux/                       # run ralph here
 ├── multi-platform-controller/                # target repo
 ├── multi-platform-controller-ralph-work/     # created by ralph
@@ -166,7 +174,7 @@ The work dir always lands beside the repo.
 
 ### 4.1 Visual tracking (`ralph watch`)
 
-`ralph watch <spec.md>` opens a read-only dashboard for one spec: a header, then one block per
+Because squinting at scrolling JSON for two hours is no way to spend an afternoon, `ralph watch <spec.md>` opens a read-only dashboard for one spec: a header, then one block per
 iteration, every phase colored by status, and the iteration's tasks listed under **Execute**.
 
 ```bash
@@ -181,8 +189,9 @@ ralph watch --state <spec-dir>/state.json    # skip spec resolution
 window running `ralph watch`, so the view is present during the interactive brainstorm; it shows a
 waiting frame until the loop writes `state.json`, then tracks live. `ralph <spec.md>` and
 `ralph <spec.md> --from plan` open it just before the phase loop when one is not already running.
-A rerun that only prints the final summary opens none. The pre-state window waits up to
-`RALPH_WATCH_PREPARE_WAIT_MS` (default 24h) for `state.json`.
+A rerun that only prints the final summary opens none. The pre-state window opened by `ralph prepare`
+waits up to `RALPH_WATCH_PREPARE_WAIT_MS` (default `86400000` ms / 24h) for `state.json`; a manually
+started `ralph watch` waits up to `RALPH_WATCH_WAIT_MS` (default `60000` ms / 60s).
 
 | `RALPH_WATCH` | Effect |
 |---|---|
@@ -191,8 +200,8 @@ A rerun that only prints the final summary opens none. The pre-state window wait
 | `0`, `no`, `false` | never open a window |
 
 Auto-opened windows force color — the status encoding is functional — even when the launching
-shell sets `NO_COLOR`; `RALPH_WATCH_COLOR=0` opts out. A manually started `ralph watch` still
-respects `NO_COLOR`; `--color` overrides it.
+shell sets `NO_COLOR`; `RALPH_WATCH_COLOR=0` (`no`/`false`) opts out. A manually started `ralph watch`
+still respects `NO_COLOR`; `--color` overrides it.
 
 If GNOME Terminal is missing or the spawn fails, the loop prints one `WARNING:` line with the manual
 command and continues. Closing the window, killing it, or never opening it changes nothing about the
@@ -204,10 +213,11 @@ the dashboard leaves the alternate screen, prints the full frame to the normal s
 Enter; the terminal's own scrollbar and scrollback then work. The running phase is visible when the
 window opens; resizing redraws.
 
-**Styles.** complete green, running bold white, pending grey, failed red with `(failed)`, skipped
-yellow with `(skipped)`. `--no-color` or a non-empty `NO_COLOR` disables color and weight;
+**Styles and `--once`.** complete green, running bold white, pending grey, failed red with `(failed)`,
+skipped yellow with `(skipped)`. `--no-color` or a non-empty `NO_COLOR` disables color and weight;
 `--color` forces them back on, and `--no-color` wins if both are given. `--interval MS` changes
-the 250 ms poll.
+the 250 ms poll (minimum 50 ms). In `--once` mode, line width comes from `COLUMNS` (default 100),
+and exit status is `0` on success, `1` if `state.json` is missing, or `2` if it is malformed JSON.
 
 **Durations.** A phase line appends its duration when both ends are known: `Plan (13m02s)`,
 `Execute (3h35m)`, `Verify (45s)`. A running phase counts up each second. Phase 1 marked complete
@@ -221,18 +231,17 @@ before this feature have no `history`, so only their current iteration is shown.
 
 **Task status.** Tasks come from the iteration's execution plan — `plan-revised.md` for iteration 0,
 `iter-<N-1>/fix-plan.md` afterwards — parsed from `### Task <n>: <title>` headings. A task counts as
-complete once its `**Report:**` field is filled in; while Execute is running, the first unfilled task
-is the running one. `(plan not written yet)` and `(no tasks)` appear when the plan file is missing or
-contains no task headings.
+complete once its `**Report:**` field is filled in (ignoring the `_(to be filled...` placeholder);
+while Execute is running, the first unfilled task is the running one. `(plan not written yet)` and
+`(no tasks)` appear when the plan file is missing or contains no task headings.
 
 **Limitations.** A separate window, not a split pane: omp exposes no pane or layout API. GNOME
 Terminal on Linux only. One dashboard per spec — a second `ralph watch` for the same spec prints
-`ralph watch already running (pid <pid>)` and exits 0. The dashboard cannot start, stop, or steer the
-loop.
+`ralph watch already running (pid <pid>)` and exits 0. The dashboard looks; it does not touch — it cannot start, stop, or steer the loop.
 
 ## 5. Spec format
 
-The spec must start with YAML frontmatter containing `repo:` and `test_cmd:`.
+Copy `RALPH_TEMPLATE.md` as a starting point. The spec must start on line 1 with YAML frontmatter (`---` … `---`) containing `repo:` and `test_cmd:`.
 
 ```markdown
 ---
@@ -244,14 +253,14 @@ test_cmd: go test
 ```
 
 - A relative `repo:` resolves against the spec file's directory.
-- Required `test_cmd:` is the prefix of every test command (`go test`, `python3 -m unittest`, `npm test`, …). There is no default. Verify and receive-review sessions may run only `<test_cmd>` and `<test_cmd> *`; plans are told to use it. No parentheses or `*`. Pick a narrow prefix: `test_cmd: npm` would allow any `npm` command. Edits take effect on resume.
+- Required `test_cmd:` is the prefix of every test command (`go test`, `python3 -m unittest`, `npm test`, …). There is no default. Verify and receive-review sessions may run only `<test_cmd>` and `<test_cmd> *` (fullreview allows read-only `git`, `jq`, and `<test_cmd>`); plans are told to use it. No parentheses or `*`. Pick a narrow prefix: `test_cmd: npm` would allow any `npm` command. Edits take effect on resume.
 - One pair of surrounding quotes is stripped. No inline comments. Other keys are ignored.
 - `repo:` must point at the repo's top level.
 - The spec file name (minus `.md`) becomes the branch name `ralph/<spec-name>`, so it must be valid in a git branch name.
 
 ## 6. Work dir, resume, git, limits
 
-```
+```text
 <repo>-ralph-work/
 ├── common-pitfalls.md          # shared by every spec for this repo
 └── <spec-name>/
@@ -259,24 +268,26 @@ test_cmd: go test
     ├── .lock/                  # present only while a run is active
     ├── watch.pid               # present only while a dashboard is open
     ├── spec-reviewed.md  plan.md  plan-testing.md  plan-revised.md
-    ├── iter-0/review.md  iter-0/fix-plan.md  iter-0/fullreview-slots.tsv  iter-1/…
-    ├── fullreview/             # <skill>__<repo>__<spec>__r<N>.md, one per persona and round…
-    ├── omp/                    # per-phase bash policy configs
+    ├── iter-0/                 # review.md, fix-plan.md, fullreview-slots.tsv, qodo-*.{json,txt}; iter-1/…
+    ├── fullreview/             # <skill>__<repo>__<spec>__r<N>.md, one per persona and round
+    ├── omp/                    # per-phase bash policy configs (test-only.yml, fullreview.yml, qodo.yml)
     ├── rendered/               # every prompt sent to an agent
-    └── archive/                # superseded review files
+    └── archive/                # superseded review files (archived when verify reruns)
 ```
 
 - **Phase timestamps:** each `phases.<phase>` entry carries `status` plus `started_at`/`finished_at` (ISO-8601 UTC) when known; `ralph watch` renders durations from them.
-- **Resume:** rerun the same command. Completed phases are skipped; a failed or interrupted phase reruns. `--from plan` only takes effect while phase 1 is not yet complete.
-- **Git, first run:** requires a clean tree, creates and checks out `ralph/<spec-name>`, records the base commit.
+- **Resume:** rerun the same command. Completed and skipped phases are skipped; a failed or interrupted phase reruns. `--from plan` only takes effect while phase 1 is not yet complete. Rerunning a `complete` or `halted` spec prints the final summary without opening a dashboard window and exits 0.
+- **Git, first run:** requires a clean tree with at least one commit and no existing `ralph/<spec-name>` branch; creates and checks out `ralph/<spec-name>` and records the base commit.
 - **Git, resume:** requires that branch to be checked out. Uncommitted executor changes are expected.
-- **Nothing is committed.** Review the branch with `git diff <base commit>` plus untracked files, then commit yourself.
+- **Nothing is committed.** Review the branch with `git diff <base commit>` plus untracked files, then commit yourself. Somebody in this partnership has to sign the check.
 - **Iteration limit:** 10 execution passes (iterations 0–9). Hitting it sets `halted` and exits 1.
 - The final summary lists branch, base commit, iteration, last review path, and every `needs-discussion` finding.
 
 ## 7. Headless sessions: progress, limits, completion
 
-Each phase runs `omp -p --mode json` and is filtered to one line per meaningful event: model, tool call, assistant message, and turn usage. Non-JSON output is ignored. The `execute` phase is the executor; it writes code and fills Report fields.
+Each headless phase runs `omp -p --mode json --print-thoughts --no-session --no-lsp --approval-mode yolo` and filters stdout to one line per meaningful event: model, thinking chunks, assistant prose, tool calls, tool/session errors, turn usage (tokens, cost, cache), and stream heartbeats. Non-JSON output is ignored. The `execute` phase is the executor; it writes code and fills Report fields.
+
+**Execution permissions.** Yes, the flag is literally `--approval-mode yolo` — which sounds like a terrible life choice, until you look underneath. Print mode has no interactive approval UI, so the cage lives in the per-phase `--tools` list (phases 4 and 10 omit `bash` entirely) and the `--config` bash overlays in `omp/` (restricting phases 6, 7, 8, and 9). Locked down and quick to reject nonsense, just like my nephew Doron from Israel.
 
 | Guard | Default | Override |
 |---|---|---|
@@ -284,9 +295,9 @@ Each phase runs `omp -p --mode json` and is filtered to one line per meaningful 
 | Wall-clock limit for the execute phase | `4h` | `RALPH_EXECUTE_TIMEOUT=6h` |
 | Spend cap per phase (`--max-cost`; checked between requests, so one request can overshoot) | none | `RALPH_MAX_COST_USD=5` |
 
-Values accept `timeout(1)` durations (`30s`, `45m`, `2h`). A hit limit fails the phase; rerun to resume. The shell also wraps each phase in `timeout`, so a hung omp cannot block the loop indefinitely.
+Wall-clock limits accept `timeout(1)` durations (`30s`, `45m`, `2h`); `RALPH_MAX_COST_USD` is a numeric USD cap. A hit limit fails the phase; rerun to resume. The shell passes `--max-time` to `omp` and wraps each phase in `timeout`, so a hung `omp` cannot block the loop indefinitely.
 
-**Completion marker.** Every phase prompt except execute ends with an instruction to append `<!-- ralph:done <random token> -->` to the phase's output file as its very last action. The token is new for each session. If the session exits without it — typically after announcing a next step and stopping — the phase fails even though the output file exists. The execute phase is the exception: the executor may stop early and report, and verify catches unfinished tasks.
+**Completion marker.** Models have a charming habit of announcing *"Now I will finish the review!"* and immediately leaving the building. To catch that *mishigas*, every headless phase except `execute` ends its prompt with an instruction to append `<!-- ralph:done <random token> -->` to the phase's output file as its very last action. The token is new for each session. If the session exits without it, the phase fails even though the output file exists. `execute` is the exception: the executor may stop early and report, and `verify` catches unfinished tasks. Interactive phase 1 only checks that `spec-reviewed.md` is non-empty.
 
 **Model routing.** Override per run:
 
@@ -303,16 +314,23 @@ The `qodo` phase runs a preflight before the review session:
 
 1. `qodo read whoami --json` — must be authenticated.
 2. Derive `owner/repo` (or `group/subgroup/repo`) from the repo's `origin` URL.
-3. `qodo codebase search-repos --query <path>` — the exact repository must appear in the account's accessible repos.
+3. `qodo codebase search-repos --query <path> --json` — the exact repository must appear in the account's accessible repos (case-insensitive match).
 4. `git branch -r --contains <base>` — the base commit must be on a remote-tracking branch, because Qodo clones it.
 
 A repository the account cannot access is **not** a failure: the phase records
 `{"supported": false, …}` in `iter-N/qodo-preflight.json`, appends a "Qodo review skipped"
 note to `review.md`, marks the phase `skipped`, and the loop continues to phase 9. Every other
-failed check (missing CLI, auth, lookup error, unpushed base) stops the phase with an actionable
-error and no review is attempted. The review session writes `iter-N/qodo-context.json` and appends findings to `review.md`; a Qodo failure writes `iter-N/qodo-error.txt` and fails the phase rather than pretending the review was clean. The phase always runs Qodo with `--deep --full`; there is no fast checkpoint.
+failed check (missing CLI, auth, missing/unparseable `origin` remote, lookup error, unpushed base)
+stops the phase with an actionable error and no review is attempted. When supported, preflight
+records `{"supported": true, …}` in `iter-N/qodo-preflight.json`, and the review session writes
+`iter-N/qodo-context.json`, captures the raw synchronous review JSON to `iter-N/qodo-review.json`
+via `bin/qodo-capture` (with bash auto-backgrounding disabled), and appends findings to `review.md`.
+A Qodo failure writes `iter-N/qodo-error.txt` and fails the phase rather than pretending the review
+was clean. The phase always runs Qodo with `--deep --full`; there is no fast checkpoint.
 
 ## 9. Troubleshooting
+
+Something *kvetched*? Good news: Ralph prefers to fail loudly and hand you a receipt rather than smiling, nodding, and silently writing *gornisht*. Match your error below:
 
 | Message | Fix |
 |---|---|
@@ -322,6 +340,7 @@ error and no review is attempted. The review session writes `iter-N/qodo-context
 | `Spec name '…' is not valid in a git branch name` | Rename the spec file. |
 | `--from plan needs a non-empty …` | Write the reviewed spec first, or run without `--from plan` to brainstorm. |
 | `state.json belongs to a different spec` | Two specs share a file name for one repo. Rename one. |
+| `has no commits. Make an initial commit first.` | Create an initial commit in the target repo before running Ralph. |
 | `has uncommitted changes. Commit or stash first.` | Clean the tree before the first run. |
 | `Branch ralph/… already exists … without matching ralph state` | Delete the branch or rename the spec. |
 | `is on branch 'X', expected 'ralph/…'` | `git switch ralph/<spec-name>`, then rerun. |
@@ -330,13 +349,16 @@ error and no review is attempted. The review session writes `iter-N/qodo-context
 | `omp timed out after …` | Rerun; raise `RALPH_PHASE_TIMEOUT` / `RALPH_EXECUTE_TIMEOUT` if the phase legitimately needs longer. |
 | `ended unfinished: … has no completion marker` | The session stopped before its last step. Rerun. |
 | `stopped at RALPH_MAX_COST_USD` | Raise the cap and rerun. |
+| `No tasks found in …` | The execution plan has no `### Task N:` headings. Inspect `plan-revised.md` (or `iter-N/fix-plan.md`), fix or reset the prior planning phase, and rerun. |
+| `Qodo needs an 'origin' remote` / `cannot derive a … repository path from origin URL` | Configure an `origin` remote whose URL contains `owner/repo` (or `group/subgroup/repo`), then rerun. |
 | `Qodo is not authenticated` | `qodo login`, then rerun. |
 | `Qodo does not expose repository '…'` | Not fatal: the phase is skipped and the loop continues. Register the repo or log in with an account that can access it to get Qodo findings. |
 | `base commit … is not on any remote-tracking branch` | Push the base commit or fetch the remote. |
 | `Qodo review failed: …` | Read `iter-N/qodo-error.txt`; fix auth/entitlement/transport, then rerun. `closed_preview` means the org is not enrolled; do not retry until it is. |
 | `Full review: none of the 10 personas produced a usable review` | Every persona is listed under `### Incomplete personas` in `iter-N/review.md` with its reason. Fix the cause (model, quota, timeout), then rerun; the retry replaces that section. |
 | `Full review: … has no '## Phase 7: Full Review' section` | The session ended without appending its findings. Rerun. |
-| `WARNING: Full review: N/10 personas completed` | Not fatal. The missing personas are recorded in `review.md` and carried into the phase 9 summary. Rerun the phase only if you want their review. |
+| `WARNING: Full review: N/10 personas completed` | Not fatal; the phase is marked `complete`, and missing personas are recorded in `review.md` and carried into the phase 9 summary. A plain rerun skips it — to retry phase 7 in the same iteration, set `phases.fullreview.status` to `"pending"` in `state.json` first. |
+| `No '**Loop decision:** STOP|CONTINUE' line in …` | Phase 9 ended without writing its decision line. Rerun to retry `receive-review`. |
 | `Phase <x> failed. Fix the cause, then rerun: ralph <spec>` | Read the agent output above it, fix, rerun. |
 | `Interrupted` (exit 130) | Rerun to resume. |
 | `Iteration limit reached` | Read the last `review.md`; finish by hand or adjust the spec and start a new spec name. |
@@ -345,10 +367,10 @@ error and no review is attempted. The review session writes `iter-N/qodo-context
 | `python3 is not on PATH` | Install Python 3; `ralph watch` and the auto-opened window need it. The loop runs without it. |
 | `WARNING: gnome-terminal not found` or no window appears | Install GNOME Terminal, or run `ralph watch <spec.md>` in a second terminal. `RALPH_WATCH=0` suppresses the attempt. |
 
-## Tests
+## 10. Tests
 
 ```bash
 tests/regress.sh
 ```
 
-Stubs `omp` and `qodo`, uses throwaway repos under `mktemp -d`. No network, no model calls.
+Stubs `omp`, `qodo`, and `gnome-terminal`, using throwaway git repos under `mktemp -d`. Requires `just`, `jq`, `git`, and `python3` (plus `node` optionally to run the `phase1-max-thinking.js` extension tests). No network, no model calls, no surprise invoice — just honest bash and throwaway repos. Be a *mensch* and run it before you open a PR.

@@ -1,11 +1,23 @@
 #!/usr/bin/env bash
-# Spec frontmatter parsing and target-repo resolution. Sourced; functions return 1 after printing one error line.
+# Spec YAML frontmatter parsing and target-repo resolution.
+# Sourced by justfile (and required before lib/git.sh). Functions print one
+# "ERROR: ..." line to stderr and return 1 on failure.
+# Globals set by ralph_resolve_spec (unexported):
+#   RALPH_REPO_DIR, RALPH_SPEC_NAME, RALPH_WORK_DIR, RALPH_SPEC_DIR, RALPH_TEST_CMD
+# Note: bin/ralph-watch mirrors ralph_spec_value and ralph_resolve_spec,
+# including their exact error texts.
 
+# ralph_err <message...>
+# Prints "ERROR: <message>" to stderr. Also used by lib/git.sh and justfile.
 ralph_err() {
     echo "ERROR: $*" >&2
 }
 
-# Prints the value of <key> from the spec's YAML frontmatter, or nothing if the key is absent
+# ralph_spec_value <spec> <key>
+# Prints the trimmed, unquoted value of <key> from <spec>'s opening ---...---
+# YAML frontmatter, or an empty line if <key> is absent. First matching key line
+# wins even when empty; at most one matching pair of surrounding quotes is
+# stripped. Returns 1 if <spec> is empty or lacks opening/closing '---'.
 ralph_spec_value() {
     local spec="$1" key="$2" line first=1 closed=0 value="" found=0
     while IFS= read -r line || [ -n "$line" ]; do
@@ -45,7 +57,14 @@ ralph_spec_value() {
     printf '%s\n' "$value"
 }
 
-# Sets RALPH_REPO_DIR, RALPH_SPEC_NAME, RALPH_WORK_DIR, RALPH_SPEC_DIR, RALPH_TEST_CMD for an absolute spec path
+# ralph_resolve_spec <spec>
+# Validates required frontmatter keys ('repo:', 'test_cmd:') for an absolute
+# spec path, resolves relative 'repo:' paths against dirname <spec> via
+# realpath -m, checks that the target is an existing git top-level directory,
+# and validates 'ralph/<spec_name>' as a git branch name.
+# Sets globals: RALPH_REPO_DIR, RALPH_TEST_CMD, RALPH_SPEC_NAME,
+# RALPH_WORK_DIR (<repo parent>/<repo basename>-ralph-work), and
+# RALPH_SPEC_DIR ($RALPH_WORK_DIR/$RALPH_SPEC_NAME). Returns 1 on error.
 ralph_resolve_spec() {
     local spec="$1" value repo top test_cmd
     value=$(ralph_spec_value "$spec" repo) || return 1

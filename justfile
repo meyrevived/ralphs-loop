@@ -1,11 +1,18 @@
+# Ralph's Loop orchestration recipes (invoked by bin/ralph and /ralph).
+# Public recipes: `run` and `prepare`. All phase recipes are `[private]`.
+
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Phase recipes locate lib/ and templates/ through this, never through the caller's cwd
+# Recipes and helpers locate lib/, templates/, bin/, extensions/, and fullreview/ through this, never caller cwd.
 export RALPH_INSTALL_DIR := justfile_directory()
 
-# Run or resume Ralph's Loop for one spec (invoked by bin/ralph and /ralph)
-# from: brainstorm (default) starts with phase 1; plan skips it and requires a reviewed spec
-# already written by the invoking session — the /ralph command runs the brainstorm itself.
+# Validates prerequisites, acquires <spec_dir>/.lock, creates or resumes the ralph/<spec>
+# branch and state.json, runs phases 1-4 once, then loops phases 5-10 until receive-review
+# outputs STOP or the 10-iteration cap (iterations 0-9) is reached.
+# `from`: brainstorm (default) runs phase 1; plan skips phase 1 and requires a non-empty
+# spec-reviewed.md already written by the invoking session (/ralph runs phase 1 itself).
+
+# Run or resume Ralph's Loop for a spec (from: brainstorm|plan)
 [no-exit-message]
 run spec from="brainstorm":
     #!/usr/bin/env bash
@@ -49,6 +56,7 @@ run spec from="brainstorm":
         exit 1
     fi
     trap 'rmdir "$lock" 2>/dev/null || true' EXIT
+    # Mark any running phase failed before exiting on INT/TERM so resume knows where to restart; EXIT still releases $lock.
     on_signal() {
         trap - INT TERM
         if [ -f "$RALPH_STATE_FILE" ]; then
@@ -106,6 +114,7 @@ run spec from="brainstorm":
     # Re-read every run: editing test_cmd in the spec takes effect on resume
     ralph_set test_cmd "$RALPH_TEST_CMD"
 
+    # Print final run metadata and every needs-discussion verdict from the last review.
     summary() {
         local review
         review=$(ralph_path review)
@@ -133,6 +142,7 @@ run spec from="brainstorm":
         fi
     }
 
+    # Run one phase recipe unless already complete or skipped; record phase status in state.json.
     run_phase() {
         local phase="$1"
         case "$(ralph_phase_status "$phase")" in
@@ -185,9 +195,11 @@ run spec from="brainstorm":
         ralph_start_iteration
     done
 
-# Render the phase 1 prompt and print its paths. Creates no branch, lock, or state: the
-# /ralph command runs the brainstorm in the invoking session, then calls run --from plan.
-# Opens the dashboard when enabled so /ralph shows the view during phase 1.
+# Creates no branch, lock, or state.json: /ralph runs phase 1 in the invoking session and
+# then calls `run --from plan`. Opens the dashboard when enabled so /ralph shows a waiting
+# frame during phase 1. Prints repo_dir=, spec_dir=, prompt=, reviewed_spec=.
+
+# Render the phase 1 brainstorm prompt and print resolved paths
 [no-exit-message]
 prepare spec:
     #!/usr/bin/env bash
@@ -223,7 +235,8 @@ prepare spec:
         "$RALPH_INSTALL_DIR/lib/render.sh" "$RALPH_INSTALL_DIR/templates/1-brainstorm.md" > "$prompt"
     fi
 
-    # just interprets a literal brace pair in a recipe body, so build it at runtime
+    # Two template engines walk into a bash recipe: just devours literal brace pairs like cousin
+    # Shlomo devours free deli pickles, so build the pair at runtime.
     lb='{'
     if [ ! -s "$prompt" ] || grep -qF "$lb$lb" "$prompt"; then
         ralph_err "Brainstorm prompt is empty or unrendered: $prompt"
@@ -234,7 +247,7 @@ prepare spec:
     printf 'repo_dir=%s\nspec_dir=%s\nprompt=%s\nreviewed_spec=%s\n' \
         "$RALPH_REPO_DIR" "$RALPH_SPEC_DIR" "$prompt" "$RALPH_SPEC_DIR/spec-reviewed.md"
 
-# Phase 1: Brainstorm the spec — interactive when a terminal is attached
+# Phase 1: Brainstorm the spec — interactive when a terminal is attached (RALPH_INTERACTIVE overrides)
 [private]
 [no-exit-message]
 brainstorm:
@@ -301,7 +314,7 @@ revise:
     RALPH_THINKING=auto ralph_omp "$rendered" "$(ralph_path revised_plan)" "$(ralph_model revise)" \
         "read,write,edit,grep,glob"
 
-# Phase 5: Execute the plan
+# Phase 5: Execute the plan (defaults to RALPH_EXECUTE_TIMEOUT=4h; completion marker disabled)
 [private]
 [no-exit-message]
 execute:
@@ -378,7 +391,7 @@ fullreview:
         "read,write,edit,bash,grep,glob,task,wait" "$cfg"
     ralph_fullreview_conclude "$slots" "$review"
 
-# Phase 8: Qodo code review (repository support checked first)
+# Phase 8: Qodo code review (preflight checks repository support first; marks skipped if unexposed)
 [private]
 [no-exit-message]
 qodo:
@@ -422,7 +435,7 @@ qodo:
         exit 1
     fi
 
-# Phase 9: Validate review findings
+# Phase 9: Validate review findings and require '**Loop decision:** STOP|CONTINUE'
 [private]
 [no-exit-message]
 receive-review:

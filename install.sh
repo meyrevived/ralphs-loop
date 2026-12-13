@@ -1,5 +1,23 @@
 #!/usr/bin/env bash
-# Usage: install.sh [--prefix DIR] [--omp-agent-dir DIR] [--uninstall]
+# Install or remove Ralph's Loop symlinks pointing into this clone.
+#
+# Usage: install.sh [--prefix DIR] [--omp-agent-dir DIR] [--standards-dir DIR] [--uninstall]
+#
+# Managed symlinks:
+#   <prefix>/bin/ralph                               -> bin/ralph
+#   <prefix>/bin/ralph-watch                         -> bin/ralph-watch
+#   <omp-agent-dir>/commands/ralph.md                -> commands/ralph.md
+#   <omp-agent-dir>/extensions/phase1-max-thinking.js -> extensions/phase1-max-thinking.js
+#   <omp-agent-dir>/skills/{go-coding,ginkgo-testing}-standards (optional, --standards-dir)
+#
+# Environment:
+#   OMP_AGENT_DIR        Default for --omp-agent-dir (fallback: PI_CODING_AGENT_DIR,
+#                        then ~/.omp/agent).
+#   PI_CODING_AGENT_DIR  Legacy fallback for OMP_AGENT_DIR.
+#
+# Prerequisites checked on install: omp, just, jq, git, qodo (required);
+# python3, gnome-terminal (optional, used by `ralph watch`). Existing non-matching
+# files or symlinks are never overwritten or deleted.
 set -euo pipefail
 
 clone="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -15,9 +33,10 @@ while [ "$#" -gt 0 ]; do
         --uninstall) uninstall=1; shift ;;
         -h|--help)
             echo "Usage: install.sh [--prefix DIR] [--omp-agent-dir DIR] [--standards-dir DIR] [--uninstall]"
-            echo "  --prefix DIR         install bin/ralph into DIR/bin (default: ~/.local)"
-            echo "  --omp-agent-dir DIR  install commands/ralph.md into DIR/commands (default: ~/.omp/agent)"
+            echo "  --prefix DIR         install bin/ralph and bin/ralph-watch into DIR/bin (default: ~/.local)"
+            echo "  --omp-agent-dir DIR  install commands/ralph.md into DIR/commands and extensions/phase1-max-thinking.js into DIR/extensions (default: \$OMP_AGENT_DIR, \$PI_CODING_AGENT_DIR, or ~/.omp/agent)"
             echo "  --standards-dir DIR  fallback: symlink go-coding-standards and ginkgo-testing-standards from DIR into <omp-agent-dir>/skills (unnecessary when the infra-superpowers plugin is installed)"
+            echo "  --uninstall          remove symlinks created by this clone (pass --standards-dir to also remove standards skill links)"
             exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -32,10 +51,12 @@ command_target="$clone/commands/ralph.md"
 extension_link="$omp_agent_dir/extensions/phase1-max-thinking.js"
 extension_target="$clone/extensions/phase1-max-thinking.js"
 
+# Return 0 when $1 is a symlink whose resolved path matches $2.
 points_here() {
     [ -L "$1" ] && [ "$(readlink -f "$1")" = "$(readlink -f "$2")" ]
 }
 
+# Remove symlink $1 only if it resolves to clone target $2; refuse to touch foreign entries.
 remove_link() {
     local l="$1" t="$2"
     if points_here "$l" "$t"; then
@@ -49,6 +70,7 @@ remove_link() {
     fi
 }
 
+# Create symlink $1 -> $2 (inside $clone), refusing to overwrite a foreign file or link.
 install_link() {
     local l="$1" t="$2"
     if [ -e "$l" ] || [ -L "$l" ]; then
@@ -64,6 +86,7 @@ install_link() {
     echo "Installed $l -> $t"
 }
 
+# Create symlink $1 -> $2 for targets outside $clone (used by --standards-dir).
 install_external_link() {
     local l="$1" t="$2"
     if [ -e "$l" ] || [ -L "$l" ]; then
@@ -79,6 +102,7 @@ install_external_link() {
     echo "Installed $l -> $t"
 }
 
+# Remove symlink $1 only if it resolves to external target $2.
 remove_external_link() {
     local l="$1" t="$2"
     if points_here "$l" "$t"; then
@@ -95,6 +119,7 @@ remove_external_link() {
 standards_skills=(go-coding-standards ginkgo-testing-standards)
 standards_target_dir="$omp_agent_dir/skills"
 
+# Symlink required standards skills from $standards_dir after verifying SKILL.md exists.
 install_standards() {
     local skill
     for skill in "${standards_skills[@]}"; do
@@ -106,6 +131,7 @@ install_standards() {
     done
 }
 
+# Remove standards skill symlinks pointing into $standards_dir; return 1 if any fail.
 remove_standards() {
     local skill status=0
     for skill in "${standards_skills[@]}"; do

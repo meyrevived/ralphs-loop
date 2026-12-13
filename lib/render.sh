@@ -1,12 +1,27 @@
 #!/usr/bin/env bash
-# Usage: render.sh <template>. Requires RALPH_STATE_FILE.
-# When sourced, defines ralph_render and ralph_require_output instead.
+# Prompt template renderer (dual-mode: executable or sourced library).
+#   Direct execution: render.sh <template>  -> writes rendered prompt to stdout.
+#   Sourced:          sets RALPH_LIB_DIR, sources lib/state.sh and lib/models.sh,
+#                     and defines ralph_render and ralph_require_output.
+# Env vars read:
+#   RALPH_STATE_FILE        Path to state.json (required unless RALPH_RENDER_STATELESS=1).
+#   RALPH_RENDER_STATELESS  When 1, skips the state.json existence check (used by ralph prepare).
+#   RALPH_INSTALL_DIR       Install root for default QODO_CAPTURE and FULLREVIEW_DIR paths
+#                           (defaults to parent of RALPH_LIB_DIR).
+#   Placeholder overrides   Any non-empty env var matching a {{KEY}} placeholder overrides the
+#                           state.json lookup (except REPO_NAME and SPEC_NAME, which are always
+#                           derived from REPO_DIR and ORIGINAL_SPEC). Non-state placeholders:
+#                           QODO_CAPTURE, FULLREVIEW_DIR, FULLREVIEW_SLOTS (default ""),
+#                           TASK_RANGE_START (default 1), TASK_RANGE_END (default 999).
 
 RALPH_LIB_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 source "$RALPH_LIB_DIR/state.sh"
 source "$RALPH_LIB_DIR/models.sh"
 
-# Renders templates/<name>.md into <spec dir>/rendered/<out>.md and prints the rendered path
+# ralph_render <name> [out]
+# Renders templates/<name>.md into <spec_dir>/rendered/<out>.md (<out> defaults
+# to <name>) and prints the rendered path. Returns 1 if rendering fails, the
+# output is empty, or any unrendered '{{' token remains.
 ralph_render() {
     local name="$1" out="${2:-$1}" rendered
     rendered="$(ralph_get spec_dir)/rendered/$out.md"
@@ -19,6 +34,8 @@ ralph_render() {
     echo "$rendered"
 }
 
+# ralph_require_output <file>
+# Fails (returns 1, error on stderr naming current_phase) if <file> is missing or empty.
 ralph_require_output() {
     if [ ! -s "$1" ]; then
         echo "ERROR: Phase $(ralph_get current_phase) did not write $1" >&2
@@ -26,6 +43,7 @@ ralph_require_output() {
     fi
 }
 
+# Library mode stops here; direct execution renders <template> to stdout.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then
     return 0
 fi
@@ -33,8 +51,10 @@ fi
 set -euo pipefail
 TEMPLATE="$1"
 
-# Non-empty environment value wins; otherwise read state. Lets `ralph prepare` render the
-# phase 1 prompt before any state or branch exists.
+# val <env_var> <fallback cmd...>
+# Prints ${!<env_var>} when non-empty; otherwise executes <fallback cmd...> to
+# read from state.json. Lets `ralph prepare` render the phase 1 prompt before
+# any state or branch exists.
 val() {
     local name="$1"; shift
     if [ -n "${!name:-}" ]; then
@@ -44,12 +64,17 @@ val() {
     fi
 }
 
+# In stateless mode (`ralph prepare`), state.json does not exist yet. `val` below still
+# knocks on its door for any unset placeholder and survives on Bash `set -e` ignoring
+# command-substitution exits inside argument lists — ugly as Uncle Motl's 1984 Buick,
+# and somehow just as dependable.
 if [ "${RALPH_RENDER_STATELESS:-0}" != 1 ] && [ ! -f "$RALPH_STATE_FILE" ]; then
     echo "ERROR: No state file at $RALPH_STATE_FILE" >&2
     exit 1
 fi
 
-# Literal split/join substitution: values containing | & \ or newlines pass through unchanged
+# Literal split/join substitution via jq instead of sed: values containing |, &, \, or
+# newlines pass through without waking anyone up at 3 AM to debug a spec named `a&b`.
 jq -Rsj \
     --arg REPO_DIR "$(val REPO_DIR ralph_get repo_dir)" \
     --arg SPEC_DIR "$(val SPEC_DIR ralph_get spec_dir)" \
