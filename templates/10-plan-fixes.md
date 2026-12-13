@@ -1,4 +1,4 @@
-# Ralph's Loop — Phase 9: Plan Fixes
+# Ralph's Loop — Phase 10: Plan Fixes
 
 **Repository:** {{REPO_DIR}}
 **Reviewed spec:** {{REVIEWED_SPEC}}
