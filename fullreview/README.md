@@ -1,6 +1,6 @@
 # fullreview
 
-Ten opinionated reviewer personas and one round-slot allocator, all vendored locally for **Phase 7 (`fullreview`)** of Ralph's Loop (see [../README.md](../README.md), section 1.3). Ralph fetches nothing at install or run time — if your code gets roasted here, at least the roast stays on local disk.
+Ten opinionated reviewer personas and one round-slot allocator, all vendored locally for **Phase 7 (`fullreview`)** of Ralph's Loop (see [../README.md#full-review-phase-7](../README.md#full-review-phase-7)). Ralph fetches nothing at install or run time — if your code gets roasted here, at least the roast stays on local disk.
 
 Paths and commands below are relative to the repository root (`ralphs-loop/`).
 
@@ -12,7 +12,7 @@ Paths and commands below are relative to the repository root (`ralphs-loop/`).
 | `fullreview/slots.sh` | Allocates per-persona review file paths and increments round numbers. Invoked by `lib/fullreview.sh`, never by the model. |
 | `lib/fullreview.sh` | Shell helpers: locates `fullreview/`, sanitizes repo/spec tokens, runs `slots.sh`, drops stale Phase 7 sections on rerun, and checks persona completeness after the session. |
 | `lib/agent.sh` | Generates the read-only bash policy (`ralph_write_fullreview_config`) and launches the headless `omp` session (`ralph_omp`). |
-| `lib/models.sh` | Routes `fullreview` to `RALPH_MODEL_DEFAULT`. |
+| `lib/models.sh` | Routes `fullreview` to `RALPH_MODEL_FULLREVIEW` (falling back to `RALPH_MODEL_DEFAULT`, default `anthropic-enmaas/claude-sonnet-5-5`). |
 | `templates/7-fullreview.md` | Orchestration prompt, shared subagent rules, per-persona review-file format, and `review.md` output format. |
 | `justfile` (`fullreview` recipe) | Wires section cleanup, slot allocation, policy generation, prompt rendering, `omp` execution, and completeness verification. |
 
@@ -82,7 +82,8 @@ Prints one `<skill><TAB><absolute path>` line per `fullreview/personas/*.md`:
 | Variable | Default | Effect on Phase 7 |
 | --- | --- | --- |
 | `FULLREVIEW_TMP` | *(required by `slots.sh`)* | Output directory for per-persona review files. Set by `lib/fullreview.sh` to `<spec dir>/fullreview`. |
-| `RALPH_MODEL_DEFAULT` | `enmaas-glm-5-3/rits/thinkingmachines/Inkling-2-Small` | Model used by the Phase 7 orchestrator and inherited by all ten subagents (`lib/models.sh`). |
+| `RALPH_MODEL_FULLREVIEW` | `anthropic-enmaas/claude-sonnet-5-5` | Model used by the Phase 7 orchestrator and inherited by all ten subagents (`lib/models.sh`). |
+| `RALPH_MODEL_DEFAULT` | *(unset)* | Fallback model override for Phase 7 (and other non-plan/non-execute phases) when `RALPH_MODEL_FULLREVIEW` is unset (`lib/models.sh`). |
 | `RALPH_PHASE_TIMEOUT` | `60m` | Wall-clock limit for the Phase 7 `omp` session (`lib/agent.sh`). |
 | `RALPH_MAX_COST_USD` | *(unset)* | Optional `--max-cost` spend cap passed to `omp` (`lib/agent.sh`). |
 | `RALPH_INSTALL_DIR` | parent of `RALPH_LIB_DIR` | Root directory used by `ralph_fullreview_root` and `lib/render.sh` to locate `fullreview/`. |
@@ -119,5 +120,5 @@ gh api 'repos/fullsend-ai/agents/contents/skills/pr-review/sub-agents/correctnes
 3. Update the pinned upstream commit SHA in three places:
    - `fullreview/README.md` (Provenance section above)
    - `tests/regress.sh` (comment above `personas_verbatim`)
-   - `README.md` (section 1.3)
+   - `README.md` (`Full review (phase 7)`)
 4. Verify that `templates/7-fullreview.md` (shared rules, ignored frontmatter keys, unavailable-signal notes, and Wave 1 / Wave 2 split) still matches what the updated personas expect, then run `tests/regress.sh`.
