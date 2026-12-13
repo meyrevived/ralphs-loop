@@ -1,0 +1,910 @@
+#!/usr/bin/env python3
+"""Read-only dashboard for one Ralph's Loop run. Standard library only."""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime
+import json
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+PHASE_ORDER = ("brainstorm", "plan", "plan-testing", "revise", "execute", "verify",
+               "qodo", "receive-review", "fix-plan")
+LOOP_PHASES = ("execute", "verify", "qodo", "receive-review", "fix-plan")
+PHASE_LABELS = {"brainstorm": "Brainstorm", "plan": "Plan", "plan-testing": "Plan testing",
+                "revise": "Revise", "execute": "Execute", "verify": "Verify",
+                "qodo": "Qodo",
+                "receive-review": "Receive review", "fix-plan": "Fix plan"}
+STYLES = {"complete": "\x1b[32m", "running": "\x1b[1;97m", "pending": "\x1b[38;5;244m",
+          "failed": "\x1b[31m", "skipped": "\x1b[33m"}
+RESET = "\x1b[0m"
+SUFFIXES = {"failed": " (failed)", "skipped": " (skipped)"}
+TASK_HEADING_RE = re.compile(r"^### Task ([0-9]+): (.*)$")
+REPORT_RE = re.compile(r"^\*\*Report:\*\*(.*)$")
+PLACEHOLDER_PREFIXES = ("_(to be filled", "(to be filled")
+DEFAULT_INTERVAL_MS = 250
+DEFAULT_WAIT_MS = 60000
+DEFAULT_ONCE_WIDTH = 100
+MIN_INTERVAL_MS = 50
+HEADER_FMT = "Ralph: {spec_file}  branch: {branch}  base: {base}  status: {run_status}  iteration: {iteration}"
+WAITING_FMT = "Waiting for {path}…"
+NOTE_PLAN_MISSING = "(plan not written yet)"
+NOTE_NO_TASKS = "(no tasks)"
+PHASE_INDENT = "  "
+TASK_INDENT = "    "
+
+# A display line paired with its styling status: a STYLES key or "plain".
+Line = collections.namedtuple("Line", "text status")
+
+# A plan task heading: number, title, and whether the task is complete.
+Task = collections.namedtuple("Task", "number title complete")
+
+# Locations resolved from a spec file: repo dir, spec basename, work dir, spec dir.
+SpecPaths = collections.namedtuple("SpecPaths", "repo_dir spec_name work_dir spec_dir")
+
+
+class SpecError(Exception):
+    """Spec resolution failed; message carries ralph_resolve_spec's text."""
+
+
+class StateMissing(Exception):
+    """State file absent."""
+
+
+class StateMalformed(Exception):
+    """State file unreadable or not a JSON object."""
+
+
+class WatchError(Exception):
+    """Fatal watcher failure."""
+
+
+def utc_now() -> str:
+    """Current UTC time as a timestamp, matching bash `date -u +%Y-%m-%dT%H:%M:%SZ`.
+
+    Returns the formatted timestamp string.
+    """
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def env_int(name: str, default: int) -> int:
+    """Read an environment variable as a positive int.
+
+    Parameters: name of the variable; default returned when unset, unparsable,
+    or non-positive. Returns the parsed positive int or the default.
+    """
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    if value <= 0:
+        return default
+    return value
+
+
+def as_int(value: object, default: int) -> int:
+    """Loosely coerce a value to int.
+
+    Returns int(value), or default when coercion raises TypeError or ValueError.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+# --- spec resolution -------------------------------------------------------
+
+def spec_value(spec_path: str, key: str) -> str:
+    """Read one frontmatter key from a spec file's YAML frontmatter.
+
+    Parameters: spec_path (path to the spec file), key (frontmatter key).
+    Returns the unquoted, stripped value, empty when the key is absent.
+    Raises SpecError when the file is missing, empty, lacks the opening or
+    closing '---'; error texts are byte-identical to
+    lib/spec.sh:ralph_spec_value except "Spec not found: <path>", Python-only.
+    """
+    try:
+        text = open(spec_path, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        raise SpecError(f"Spec not found: {spec_path}")
+    lines = text.split("\n")
+    if text == "":
+        raise SpecError(f"Spec {spec_path} has no frontmatter: file is empty.")
+    if lines[0] != "---":
+        raise SpecError(f"Spec {spec_path} has no frontmatter: first line must be '---'.")
+    value = ""
+    found = False
+    closed = False
+    for line in lines[1:]:
+        if line == "---":
+            closed = True
+            break
+        # First key line wins even when its value is empty, matching
+        # lib/spec.sh:ralph_spec_value's `found` flag.
+        if not found and line.startswith(key + ":"):
+            value = line[len(key) + 1:]
+            found = True
+    if not closed:
+        raise SpecError(f"Spec {spec_path} has no closing '---' for its frontmatter.")
+    value = value.strip()
+    # Strip exactly one pair of matching surrounding quotes after trimming.
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("\"", "'"):
+        value = value[1:-1]
+    return value
+
+
+def resolve_spec(spec_path: str) -> SpecPaths:
+    """Resolve a spec file's frontmatter into the loop's canonical paths.
+
+    Parameter: spec_path (path to the spec file).
+    Returns SpecPaths(repo_dir, spec_name, work_dir, spec_dir) where work_dir
+    is <repo parent>/<repo basename>-ralph-work and spec_dir is
+    <work_dir>/<spec_name>. Raises SpecError with ralph_resolve_spec's exact
+    texts for a missing repo key, missing/invalid test_cmd, missing repo dir,
+    non-top-level repo path, or an invalid branch name derived from the spec
+    file name.
+    """
+    repo_value = spec_value(spec_path, "repo")
+    if repo_value == "":
+        raise SpecError(f"Spec {spec_path} has no 'repo:' key in its frontmatter. Add 'repo: <path to target repo>'.")
+    test_cmd = spec_value(spec_path, "test_cmd")
+    if test_cmd == "":
+        raise SpecError(f"Spec {spec_path} has no 'test_cmd:' key in its frontmatter. Add the prefix of the repo's test command, e.g. 'test_cmd: go test' or 'test_cmd: python3 -m unittest'.")
+    if any(ch in test_cmd for ch in "()*"):
+        raise SpecError(f"Spec {spec_path} has an invalid 'test_cmd:' value: {test_cmd}. Parentheses and '*' are not allowed.")
+    if not repo_value.startswith("/"):
+        repo_value = os.path.join(os.path.dirname(spec_path), repo_value)
+    repo = os.path.realpath(repo_value)
+    if not os.path.isdir(repo):
+        raise SpecError(f"Repo path does not exist: {repo} (from 'repo:' in {spec_path}).")
+    # The repo must be a git top level, matching lib/spec.sh's rev-parse check.
+    top = subprocess.run(["git", "-C", repo, "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    if top != repo:
+        raise SpecError(f"Repo path is not a git repository top level: {repo}. Point 'repo:' at the repo root.")
+    spec_name = os.path.basename(spec_path)
+    if spec_name.endswith(".md"):
+        spec_name = spec_name[:-3]
+    # The spec name becomes a ralph/<name> branch; validate it with git itself.
+    if subprocess.run(["git", "check-ref-format", "--branch", "ralph/" + spec_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        raise SpecError(f"Spec name '{spec_name}' (from the spec file name) is not valid in a git branch name. Rename the spec file.")
+    # work_dir mirrors RALPH_WORK_DIR, spec_dir mirrors RALPH_SPEC_DIR in lib/spec.sh.
+    work_dir = os.path.join(os.path.dirname(repo), os.path.basename(repo) + "-ralph-work")
+    return SpecPaths(repo, spec_name, work_dir, os.path.join(work_dir, spec_name))
+
+
+# --- state access ----------------------------------------------------------
+
+def load_state(state_path: str) -> dict:
+    """Read and parse a state.json file.
+
+    Raises StateMissing when the file is absent, StateMalformed when it is
+    unreadable, not valid JSON, or not a JSON object. Returns the parsed dict.
+    """
+    if not os.path.isfile(state_path):
+        raise StateMissing(state_path)
+    try:
+        raw = open(state_path, "r", encoding="utf-8").read()
+    except OSError as err:
+        raise StateMalformed(str(err))
+    try:
+        data = json.loads(raw)
+    except ValueError as err:
+        raise StateMalformed(str(err))
+    if not isinstance(data, dict):
+        raise StateMalformed("state is not a JSON object")
+    return data
+
+
+def state_signature(state_path: str) -> tuple | None:
+    """Cheap change-detection key for a file.
+
+    Returns (mtime_ns, size, inode), or None when the file is gone.
+    ralph_jq_update replaces the file atomically via mktemp+mv, so the inode
+    changes on every state write.
+    """
+    try:
+        st = os.stat(state_path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def exec_plan_path(spec_dir: str, iteration: int) -> str:
+    """The execution plan for an iteration, mirroring lib/state.sh:ralph_path
+    exec_plan.
+
+    Returns plan-revised.md for iteration 0, iter-<iteration-1>/fix-plan.md
+    afterwards.
+    """
+    if iteration <= 0:
+        return os.path.join(spec_dir, "plan-revised.md")
+    return os.path.join(spec_dir, f"iter-{iteration - 1}", "fix-plan.md")
+
+# --- plan parsing ----------------------------------------------------------
+
+def report_is_filled(value: str) -> bool:
+    """True when a **Report:** value is non-empty after stripping and is not
+    one of the executor placeholder prefixes (the template
+    templates/4-revise-for-executor.md emits **Report:** _(to be filled by
+    executor …)_)."""
+    text = value.strip()
+    if text == "":
+        return False
+    if text.startswith(PLACEHOLDER_PREFIXES):
+        return False
+    return True
+
+
+def parse_tasks(plan_path: str) -> list[Task] | None:
+    """Read an execution plan and return Task records in document order.
+
+    None means the plan file is absent or unreadable; [] means no
+    "### Task N:" headings. Each task is complete when its first
+    **Report:** value after the heading is filled; a Report before the
+    first heading is ignored. The trailing-partial-line drop prevents a
+    half-written final heading from counting as a task.
+    """
+    try:
+        raw = open(plan_path, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+    lines = raw.split("\n")
+    if raw != "" and not raw.endswith("\n"):
+        lines = lines[:-1]
+    tasks = []
+    reports = []
+    for line in lines:
+        stripped = line.rstrip("\r")
+        m = TASK_HEADING_RE.match(stripped)
+        if m is not None:
+            tasks.append((m.group(1), m.group(2).strip()))
+            reports.append("")
+        elif tasks and reports[-1] == "":
+            r = REPORT_RE.match(stripped)
+            if r is not None:
+                reports[-1] = r.group(1)
+    return [Task(number, title, report_is_filled(reports[i]))
+            for i, (number, title) in enumerate(tasks)]
+
+# --- styling ---------------------------------------------------------------
+
+def truncate(text: str, width: int) -> str:
+    """Clip text to a character width, appending U+2026 when clipped.
+
+    Counts characters, not bytes. width <= 0 returns the empty string;
+    width 1 returns a bare ellipsis.
+    """
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width == 1:
+        return "…"
+    return text[:width - 1] + "…"
+
+
+class Style:
+    """ANSI painting toggle for line statuses.
+
+    Disabled, or an unknown status, returns the text unchanged; enabled
+    returns STYLES[status] + text + RESET.
+    """
+
+    def __init__(self, enabled: bool) -> None:
+        """Store the enabled flag."""
+        self.enabled = enabled
+
+    def paint(self, text: str, status: str) -> str:
+        """Wrap text in the status's ANSI style when enabled and known."""
+        if not self.enabled or status not in STYLES:
+            return text
+        return STYLES[status] + text + RESET
+
+
+def render_lines(lines: list[Line], width: int, style: Style) -> list[str]:
+    """Truncate each Line's plain text first, then paint.
+
+    Escape bytes never count against the width and RESET is never clipped.
+    """
+    return [style.paint(truncate(line.text, width), line.status) for line in lines]
+
+# --- frame building --------------------------------------------------------
+
+def normalize_status(value: object) -> str:
+    """Coerce a state status to a known STYLES key; default pending."""
+    if isinstance(value, str) and value in STYLES:
+        return value
+    return "pending"
+
+
+def phase_entry(phases: dict, key: str) -> dict:
+    """Return a phase entry as a dict; a missing or non-object value is empty."""
+    entry = phases.get(key)
+    return entry if isinstance(entry, dict) else {}
+
+
+def parse_timestamp(value: object) -> float | None:
+    """Parse a `%Y-%m-%dT%H:%M:%SZ` timestamp to epoch seconds.
+
+    Returns None for a missing, non-string, or malformed value so a bad
+    state file never breaks the frame.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=datetime.timezone.utc).timestamp()
+
+
+def format_duration(seconds: float) -> str:
+    """Compact duration: HhMMm, MMmSSs, or SSs; negative input clamps to 0."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def phase_duration(entry: dict, status: str, now: float) -> str:
+    """Duration suffix for a phase, or "" when the bounds are unknown.
+
+    Running phases measure started_at..now; other statuses measure
+    started_at..finished_at. A missing or malformed stamp, or a finish
+    before the start, yields no suffix.
+    """
+    started = parse_timestamp(entry.get("started_at"))
+    if started is None:
+        return ""
+    if status == "running":
+        end = now
+    else:
+        end = parse_timestamp(entry.get("finished_at"))
+        if end is None:
+            return ""
+    if end < started:
+        return ""
+    return f" ({format_duration(end - started)})"
+
+
+def task_lines(plan_path: str, execute_status: str, allow_running: bool) -> list[Line]:
+    """Task lines under an Execute phase.
+
+    (plan not written yet) when the plan is absent/unreadable, (no tasks) when
+    it has no task headings, else one "Task N: title" line per task. Only the
+    first incomplete task is running, and only when allow_running and the
+    execute phase is running; every other incomplete task is pending.
+    """
+    tasks = parse_tasks(plan_path)
+    if tasks is None:
+        return [Line(TASK_INDENT + NOTE_PLAN_MISSING, "pending")]
+    if not tasks:
+        return [Line(TASK_INDENT + NOTE_NO_TASKS, "pending")]
+    running_at = -1
+    if allow_running and execute_status == "running":
+        running_at = next((i for i, t in enumerate(tasks) if not t.complete), -1)
+    return [
+        Line(f"{TASK_INDENT}Task {t.number}: {t.title}",
+             "complete" if t.complete else ("running" if i == running_at else "pending"))
+        for i, t in enumerate(tasks)
+    ]
+
+
+def iteration_block(index: int, phases: dict, phase_keys: tuple,
+                    plan_path: str, allow_running: bool, now: float) -> list[Line]:
+    """One "Iteration <index>" plain line plus one indented label line per
+    phase in phase_keys order — never the state's own key order, so unknown
+    keys are ignored and missing keys render pending. Failed/skipped statuses
+    append their suffix, and a known duration follows it; the execute phase
+    embeds its task lines. allow_running=False for history blocks so a
+    finished iteration never shows a running task.
+    """
+    out = [Line(f"Iteration {index}", "plain")]
+    for key in phase_keys:
+        entry = phase_entry(phases, key)
+        status = normalize_status(entry.get("status"))
+        label = PHASE_INDENT + PHASE_LABELS[key] + SUFFIXES.get(status, "")
+        out.append(Line(label + phase_duration(entry, status, now), status))
+        if key == "execute":
+            out.extend(task_lines(plan_path, status, allow_running))
+    return out
+
+def header_line(state: dict) -> Line:
+    """One plain header line from the state: spec file basename, branch,
+    first 7 chars of the base commit, run status, iteration — each defaulting
+    to "?"/0 when absent.
+    """
+    spec_file = os.path.basename(str(state.get("spec_path", ""))) or "?"
+    base = str(state.get("base_commit", ""))[:7] or "?"
+    return Line(HEADER_FMT.format(spec_file=spec_file, branch=state.get("branch", "?"), base=base,
+                                  run_status=state.get("run_status", "?"),
+                                  iteration=as_int(state.get("iteration"), 0)), "plain")
+
+
+def build_frame(state: dict, spec_dir: str, now: float | None = None) -> list[Line]:
+    """Full frame: header, blank line, one block per history entry
+    oldest-first in file order with allow_running=False and each entry's own
+    iteration's plan path, then the current iteration's block with
+    allow_running=True. Iteration 0 uses PHASE_ORDER, later iterations
+    LOOP_PHASES; missing/empty history renders only the current block.
+    Durations use now, defaulting to the current time.
+    """
+    if now is None:
+        now = time.time()
+    out = [header_line(state), Line("", "plain")]
+    for entry in (state.get("history") or []):
+        n = as_int((entry or {}).get("iteration"), 0)
+        keys = PHASE_ORDER if n == 0 else LOOP_PHASES
+        out.extend(iteration_block(n, (entry or {}).get("phases") or {}, keys,
+                                   exec_plan_path(spec_dir, n), False, now))
+        out.append(Line("", "plain"))
+    current = as_int(state.get("iteration"), 0)
+    out.extend(iteration_block(current, state.get("phases") or {},
+                               PHASE_ORDER if current == 0 else LOOP_PHASES,
+                               exec_plan_path(spec_dir, current), True, now))
+    return out
+
+
+def waiting_frame(state_path: str) -> list[Line]:
+    """Single pending-styled "Waiting for <path>…" line shown before
+    state.json exists.
+    """
+    return [Line(WAITING_FMT.format(path=state_path), "pending")]
+
+# --- once mode -------------------------------------------------------------
+
+def run_once(state_path: str, spec_dir: str, color: bool) -> int:
+    """Render one frame to stdout and return the exit code.
+
+    state_path is the state file to read; spec_dir is the spec directory the
+    phases come from; color toggles ANSI styling. Returns 0 on success, 1 when
+    the state file is missing, 2 when it is malformed; errors go to stderr
+    with an `ERROR:` prefix. Width comes only from `COLUMNS` (default
+    `DEFAULT_ONCE_WIDTH`). Never touches `watch.pid`, never waits, and never
+    clips to terminal height.
+    """
+    try:
+        state = load_state(state_path)
+    except StateMissing:
+        print(f"ERROR: state file not found: {state_path}", file=sys.stderr)
+        return 1
+    except StateMalformed as err:
+        print(f"ERROR: cannot parse {state_path}: {err}", file=sys.stderr)
+        return 2
+    width = env_int("COLUMNS", DEFAULT_ONCE_WIDTH)
+    for text in render_lines(build_frame(state, spec_dir), width, Style(color)):
+        print(text)
+    return 0
+
+# --- pid file --------------------------------------------------------------
+
+def read_pid(path: str) -> int | None:
+    """Return the PID from a watch.pid JSON object, or None for invalid JSON,
+    non-object documents, or a pid that is not a real integer (strings,
+    booleans, floats rejected). Callers treat None as stale."""
+    try:
+        data = json.loads(open(path, "r", encoding="utf-8").read())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool):
+        return None
+    return pid
+
+
+def process_alive(pid: int) -> bool:
+    """Signal-0 liveness probe. PermissionError counts as alive because the
+    process exists under another uid; pid <= 0 is never alive."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class PidFile:
+    """Ownership of <spec_dir>/watch.pid, the only file the dashboard
+    ever creates."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.owned = False
+
+    def claim(self) -> int | None:
+        """Three attempts: O_CREAT|O_EXCL create wins and records
+        {"pid": os.getpid(), "started_at": utc_now()}, returning None; an
+        existing file with a live owner returns that owner's PID; a stale or
+        malformed file is unlinked and retried; exhaustion raises
+        WatchError("cannot claim <path>")."""
+        for _attempt in range(3):
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                pid = read_pid(self.path)
+                if pid is not None and process_alive(pid):
+                    return pid
+                try:
+                    os.unlink(self.path)
+                except FileNotFoundError:
+                    pass
+            else:
+                with os.fdopen(fd, "w") as handle:
+                    json.dump({"pid": os.getpid(), "started_at": utc_now()}, handle)
+                self.owned = True
+                return None
+        raise WatchError(f"cannot claim {self.path}")
+
+    def release(self) -> None:
+        """Unlink the file when owned; a missing file is tolerated; not
+        owned means no-op."""
+        if not self.owned:
+            return
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+        self.owned = False
+
+# --- terminal --------------------------------------------------------------
+
+class TerminalSession:
+    """Raw-mode terminal context for live mode.
+
+    Tracks interactivity, a resize flag, saved termios state, and the
+    previous SIGWINCH handler; used as a context manager.
+    """
+
+    def __init__(self) -> None:
+        """Capture stdin's fd; interactive only when both ends are TTYs."""
+        self.fd = sys.stdin.fileno()
+        self.interactive = sys.stdin.isatty() and sys.stdout.isatty()
+        self.resized = False
+        self._saved = None
+        self._old_winch = None
+
+    def __enter__(self) -> "TerminalSession":
+        """Enter raw mode.
+
+        No-op when non-interactive; otherwise saves termios, sets cbreak
+        (which keeps ISIG so Ctrl-C still raises SIGINT), installs the
+        SIGWINCH handler, switches to the alternate screen buffer, and
+        hides the cursor.
+        """
+        if not self.interactive:
+            return self
+        self._saved = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd)
+        self._old_winch = signal.signal(signal.SIGWINCH, self._on_winch)
+        sys.stdout.write("\x1b[?1049h\x1b[?25l")
+        sys.stdout.flush()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        """Restore cursor/primary screen, SIGWINCH handler, and termios.
+
+        No-op when non-interactive. Returns False so exceptions propagate.
+        """
+        if not self.interactive:
+            return False
+        sys.stdout.write("\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        if self._old_winch is not None:
+            signal.signal(signal.SIGWINCH, self._old_winch)
+        if self._saved is not None:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self._saved)
+        return False
+
+    def _on_winch(self, signum, frame) -> None:
+        """Flag a resize."""
+        self.resized = True
+
+    def size(self) -> tuple[int, int]:
+        """Terminal geometry as (columns, lines), falling back to
+        (DEFAULT_ONCE_WIDTH, 30) when unavailable."""
+        return tuple(shutil.get_terminal_size(fallback=(DEFAULT_ONCE_WIDTH, 30)))
+
+    def draw(self, rows: list[str]) -> None:
+        """Write one frame. Interactive: home+clear then CRLF-joined rows.
+        Non-interactive: plain newline-joined rows with a trailing newline;
+        never emits alt-screen or cursor escapes."""
+        if self.interactive:
+            sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(rows))
+        else:
+            sys.stdout.write("\n".join(rows) + "\n")
+        sys.stdout.flush()
+
+    def read_keys(self, timeout_s: float) -> str:
+        """Wait up to timeout_s for terminal input. Non-interactive sleeps
+        and returns "". Interactive: up to 32 bytes of UTF-8 with invalid
+        sequences dropped; "" on timeout."""
+        if not self.interactive:
+            time.sleep(timeout_s)
+            return ""
+        ready, _, _ = select.select([self.fd], [], [], timeout_s)
+        if not ready:
+            return ""
+        return os.read(self.fd, 32).decode("utf-8", "ignore")
+
+# --- live mode -------------------------------------------------------------
+
+QUIT_KEYS = ("q", "Q", "\x03")
+SCROLL_KEYS = {"\x1b[A": -1, "\x1b[B": 1}        # Up, Down
+PAGE_KEYS = {"\x1b[5~": -1, "\x1b[6~": 1}        # PageUp, PageDown
+HOME_KEYS = ("\x1b[H", "\x1b[1~")
+END_KEYS = ("\x1b[F", "\x1b[4~")
+
+
+def apply_key(key: str, offset: int, height: int, max_offset: int) -> tuple[int, bool]:
+    """Map one keypress to a quit flag or a scroll position.
+
+    q/Q/Ctrl-C quit, returning the offset unchanged; Up/Down move one
+    line; PageUp/PageDown move one screenful (max(1, height)); Home/End
+    jump to the first/last line. Every position is clamped to
+    [0, max_offset].
+    """
+    if key in QUIT_KEYS:
+        return offset, True
+    if key in HOME_KEYS:
+        return 0, False
+    if key in END_KEYS:
+        return max_offset, False
+    delta = SCROLL_KEYS.get(key, 0) + PAGE_KEYS.get(key, 0) * max(1, height)
+    return min(max(0, offset + delta), max_offset), False
+
+
+def initial_offset(lines: list[Line], height: int) -> int:
+    """Center the first running line in the viewport, clamped to
+    [0, len(lines) - height]; 0 when there is no running line or
+    height <= 0."""
+    index = next((i for i, line in enumerate(lines) if line.status == "running"), -1)
+    if index < 0 or height <= 0:
+        return 0
+    return min(max(0, index - height // 2), max(0, len(lines) - height))
+
+
+def viewport(rows: list[str], offset: int, height: int) -> tuple[list[str], int]:
+    """Slice rows to at most max(1, height) lines starting at the
+    clamped offset, returning the slice and the clamped start."""
+    clamped = min(max(0, offset), max(0, len(rows) - max(1, height)))
+    return rows[clamped:clamped + max(1, height)], clamped
+
+
+def poll_frame(state_path: str, spec_dir: str, now: float | None = None) -> list[Line] | None:
+    """Load state and build a frame, or return None on a missing or
+    malformed state so the caller keeps the last good frame; never
+    raises for those two conditions. now is forwarded to build_frame."""
+    try:
+        state = load_state(state_path)
+    except (StateMissing, StateMalformed):
+        return None
+    return build_frame(state, spec_dir, now)
+
+def state_done(state_path: str) -> bool:
+    """True when state.json reports run_status complete or halted.
+
+    A missing or malformed state is not done, so the loop keeps waiting.
+    """
+    try:
+        state = load_state(state_path)
+    except (StateMissing, StateMalformed):
+        return False
+    return state.get("run_status") in ("complete", "halted")
+
+
+def live_loop(term: TerminalSession, state_path: str, spec_dir: str, color: bool,
+              interval_ms: int, wait_ms: int, hint_command: str) -> int:
+    """The live dashboard loop — polls the state file every interval_ms
+    (signature change → re-render, a running phase re-renders once per
+    second so its elapsed time counts up, first frame centers the running
+    line via initial_offset), draws the waiting frame until the state appears
+    and exits 1 with the "ERROR: no state file at <path> after <n>s.
+    Start the loop first: <hint>" message after wait_ms while the file is
+    absent — a malformed or unreadable existing file keeps retrying without
+    the deadline (R7); keypresses scroll/quit via apply_key (q/Q/Ctrl-C →
+    0, Home/End jump); a resize re-draws. A complete or halted run returns
+    0 so run_live can dump the final frame to the normal screen, where the
+    terminal's own scrollbar and scrollback apply.
+    """
+    style = Style(color)
+    frame: list[Line] | None = None
+    signature: str | None = None
+    offset = 0
+    shown: list[str] | None = None
+    last_tick = -1
+    deadline = time.monotonic() + wait_ms / 1000.0
+    while True:
+        width, height = term.size()
+        current = state_signature(state_path)
+        tick = int(time.time())
+        running = frame is not None and any(line.status == "running" for line in frame)
+        if current != signature or (running and tick != last_tick):
+            signature = current
+            fresh = poll_frame(state_path, spec_dir, time.time())
+            if fresh is not None:
+                if frame is None:
+                    offset = initial_offset(fresh, height)
+                frame = fresh
+            last_tick = tick
+        if frame is None and current is None and time.monotonic() >= deadline:
+            print(f"ERROR: no state file at {state_path} after "
+                  f"{int(wait_ms / 1000)}s. Start the loop first: {hint_command}",
+                  file=sys.stderr)
+            return 1
+        rows = render_lines(frame if frame is not None else waiting_frame(state_path),
+                            width, style)
+        view, offset = viewport(rows, offset, height)
+        if view != shown or term.resized:
+            term.resized = False
+            term.draw(view)
+            shown = view
+        if state_done(state_path):
+            return 0
+        offset, quit_now = apply_key(term.read_keys(interval_ms / 1000.0), offset,
+                                     height, max(0, len(rows) - max(1, height)))
+        if quit_now:
+            return 0
+
+
+
+def _on_term(signum, frame) -> None:
+    """SIGTERM handler: raises SystemExit(0) so the unwind passes through
+    run_live's finally and removes watch.pid.
+    """
+    raise SystemExit(0)
+
+
+def dump_and_hold(state_path: str, spec_dir: str, color: bool) -> None:
+    """Print the full frame on the restored primary screen, then wait for Enter.
+
+    Called only for an interactive session after TerminalSession exits. The
+    terminal's own scrollbar and scrollback now apply; waiting keeps a
+    `exit-action close` window open while the operator scrolls.
+    """
+    try:
+        state = load_state(state_path)
+    except (StateMissing, StateMalformed):
+        return
+    width = shutil.get_terminal_size(fallback=(DEFAULT_ONCE_WIDTH, 30)).columns
+    # 2J clears the visible screen; 3J clears saved lines, so the frame is the
+    # first thing in scrollback instead of following the pre-dashboard screen.
+    sys.stdout.write("\x1b[2J\x1b[3J\x1b[H")
+    for text in render_lines(build_frame(state, spec_dir), width, Style(color)):
+        print(text)
+    print()
+    print("Press Enter to close.")
+    try:
+        sys.stdin.readline()
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def run_live(state_path: str, spec_dir: str, color: bool, interval_ms: int,
+             wait_ms: int, hint_command: str) -> int:
+    """Live-mode entry point: creates spec_dir if missing, claims watch.pid
+    before touching the terminal — a second watcher prints
+    "ralph watch already running (pid <n>)" and returns 0 without
+    disturbing the first —, installs the SIGTERM handler, runs live_loop
+    inside TerminalSession, converts KeyboardInterrupt to 0, and releases
+    the pid file on every exit path via finally. An interactive session then
+    dumps the full frame to the normal screen and waits for Enter; a piped
+    session returns without waiting.
+    """
+    os.makedirs(spec_dir, exist_ok=True)
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    pid_file = PidFile(os.path.join(spec_dir, "watch.pid"))
+    owner = pid_file.claim()
+    if owner is not None:
+        print(f"ralph watch already running (pid {owner})")
+        return 0
+    signal.signal(signal.SIGTERM, _on_term)
+    code = 0
+    try:
+        with TerminalSession() as term:
+            code = live_loop(term, state_path, spec_dir, color, interval_ms,
+                             wait_ms, hint_command)
+    except KeyboardInterrupt:
+        code = 0
+    finally:
+        pid_file.release()
+    if interactive:
+        dump_and_hold(state_path, spec_dir, color)
+    return code
+# --- cli -------------------------------------------------------------------
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    """Argument parsing for ``ralph watch``.
+
+    Optional positional spec; ``--state PATH`` skips spec resolution;
+    ``--once`` renders one stdout frame; ``--color`` forces ANSI styling
+    even when ``NO_COLOR`` is set; ``--no-color`` disables it and wins over
+    ``--color``; ``--interval MS`` defaults to ``DEFAULT_INTERVAL_MS``.
+    Exactly one of spec/--state is required, enforced with ``parser.error``.
+    """
+    parser = argparse.ArgumentParser(
+        prog="ralph watch",
+        description="Read-only dashboard for one Ralph's Loop run.")
+    parser.add_argument("spec", nargs="?",
+                        help="spec file; its frontmatter 'repo:' locates the work dir")
+    parser.add_argument("--state", metavar="PATH",
+                        help="read this state.json and skip spec resolution")
+    parser.add_argument("--once", action="store_true",
+                        help="render one frame to stdout and exit")
+    parser.add_argument("--color", action="store_true",
+                        help="force ANSI color and weight, overriding NO_COLOR")
+    parser.add_argument("--no-color", action="store_true",
+                        help="disable ANSI color and weight")
+    parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL_MS,
+                        metavar="MS",
+                        help="poll interval in milliseconds (default: 250)")
+    args = parser.parse_args(argv)
+    if args.spec is None and args.state is None:
+        parser.error("give <spec.md> or --state PATH")
+    return args
+
+
+def main(argv: list[str]) -> int:
+    """Entry logic for ``ralph watch``.
+
+    Color is disabled by ``--no-color`` (which wins) or non-empty
+    ``NO_COLOR``, unless ``--color`` forces it on.
+    ``--state`` uses that state file with its directory as spec dir and a
+    ``ralph watch --state <p>`` hint; otherwise resolve the spec
+    (``SpecError`` becomes a stderr ``ERROR:`` line and exit 1) with a
+    ``ralph <spec>`` hint. ``--once`` delegates to ``run_once``, else
+    ``run_live`` with the interval clamped to at least ``MIN_INTERVAL_MS``
+    and the wait from ``RALPH_WATCH_WAIT_MS``/``DEFAULT_WAIT_MS``.
+    """
+    args = parse_args(argv)
+    color = (not args.no_color) and (args.color or os.environ.get("NO_COLOR", "") == "")
+    if args.state:
+        state_path = os.path.realpath(args.state)
+        spec_dir = os.path.dirname(state_path) or "."
+        hint_command = "ralph watch --state " + shlex.quote(args.state)
+    else:
+        try:
+            paths = resolve_spec(os.path.realpath(args.spec))
+        except SpecError as err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+        state_path = os.path.join(paths.spec_dir, "state.json")
+        spec_dir = paths.spec_dir
+        hint_command = "ralph " + shlex.quote(args.spec)
+    if args.once:
+        return run_once(state_path, spec_dir, color)
+    return run_live(state_path, spec_dir, color, max(MIN_INTERVAL_MS, args.interval),
+                    env_int("RALPH_WATCH_WAIT_MS", DEFAULT_WAIT_MS), hint_command)
+
+
+if __name__ == "__main__":
+    try:
+        code = main(sys.argv[1:])
+    except WatchError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        code = 1
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        code = 0
+    sys.exit(code)

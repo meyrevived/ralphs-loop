@@ -3,7 +3,7 @@
 set -u
 
 CLONE="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
-T="$(mktemp -d)"
+T="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$T"' EXIT
 SYSPATH="$PATH"
 pass=0
@@ -153,12 +153,16 @@ PREFIX="$T/prefix"
 OMPDIR="$T/omp-agent"
 out=$(PATH="$T/stubs:$SYSPATH" "$CLONE/install.sh" --prefix "$PREFIX" --omp-agent-dir "$OMPDIR" 2>&1); rc=$?
 ck "install: bin and /ralph symlinks created" '[ $rc -eq 0 ] && [ -L "$PREFIX/bin/ralph" ] && [ -L "$OMPDIR/commands/ralph.md" ] && [ -L "$OMPDIR/extensions/phase1-max-thinking.js" ]'
+ck "install: ralph-watch symlink points into the clone" '[ -L "$PREFIX/bin/ralph-watch" ] && [ "$(readlink "$PREFIX/bin/ralph-watch")" = "$CLONE/bin/ralph-watch" ]'
 export PATH="$T/stubs:$PREFIX/bin:$SYSPATH"
 export STUB_LOG="$T/calls.log"
 unset STUB_FAIL_PHASE STUB_SKIP_OUTPUT STUB_STOP_AT STUB_NO_DECISION STUB_SLEEP_PHASE
 unset STUB_NO_TASKS STUB_NO_MARKER STUB_QODO_AUTH_FAIL STUB_QODO_UNSUPPORTED STUB_PHASE_LOG
 unset RALPH_PHASE_TIMEOUT RALPH_EXECUTE_TIMEOUT RALPH_MAX_COST_USD
 unset RALPH_MODEL_DEFAULT RALPH_MODEL_PLAN RALPH_MODEL_EXECUTE
+export RALPH_WATCH=0
+export COLUMNS=100
+unset NO_COLOR DISPLAY WAYLAND_DISPLAY GT_FAIL
 
 # --- helpers ---------------------------------------------------------------
 n=0
@@ -192,6 +196,48 @@ ralph_run() {
 }
 js() { jq -r "$1" "$ST"; }
 calls() { cut -d' ' -f1-3 "$STUB_LOG" | tr '\n' ';'; }
+minpath() { mkdir -p "$1"; local d="$1" b; shift; for b in "$@"; do ln -sf "$(PATH="$T/stubs:$SYSPATH" command -v "$b")" "$d/$b"; done; }
+ESC=$'\x1b'
+wdash() { n=$((n+1)); W="$T/w$n"; WST="$W/state.json"; mkdir -p "$W"; }
+mkstate() { # mkstate FILE ITERATION EXECUTE_STATUS RUN_STATUS
+    mkdir -p "$(dirname "$1")"
+    jq -n --argjson it "$2" --arg ex "$3" --arg rs "$4" '{
+      spec_path: "/specs/feat.md", branch: "ralph/feat",
+      base_commit: "0123456789abcdef", run_status: $rs, iteration: $it,
+      current_phase: "execute", history: [],
+      phases: {"brainstorm":{status:"complete"},"plan":{status:"complete"},
+        "plan-testing":{status:"complete"},"revise":{status:"complete"},
+        "execute":{status:$ex},"verify":{status:"pending"},"qodo":{status:"pending"},
+        "receive-review":{status:"pending"},"fix-plan":{status:"pending"}}}' > "$1"
+}
+wonce() { out=$(COLUMNS="${COLUMNS:-100}" "$CLONE/bin/ralph-watch" --state "$WST" --once "$@" 2>&1 </dev/null); rc=$?; }
+maxlen() { python3 -c 'import sys; print(max((len(l) for l in sys.stdin.read().splitlines()), default=0))'; }
+wspec_once() { out=$("$CLONE/bin/ralph-watch" "$1" --once 2>&1 </dev/null); rc=$?; }
+# Run the Python helper-unit fixture; its JSON result lands in $units.
+watch_units() { units=$(WATCH_BIN="$CLONE/bin/ralph-watch" python3 "$T/watch_units.py" "$ST" "$ST.bad" "$S"); }
+# Poll a shell condition string up to 100 times (5s); returns 1 on timeout.
+waitfor() { local i; for i in $(seq 1 100); do eval "$1" && return 0; sleep 0.05; done; return 1; }
+# Poll a file for a literal string up to 100 times (5s); returns 1 on timeout.
+waitfor_file() { local i; for i in $(seq 1 100); do grep -qF -- "$2" "$1" 2>/dev/null && return 0; sleep 0.05; done; return 1; }
+# Start a live watcher in the background; sets wpid and truncates live.out/live.err.
+wstart() {
+    local st="$1"; shift
+    : > "$T/live.out"; : > "$T/live.err"
+    COLUMNS=200 LINES=60 "$CLONE/bin/ralph-watch" --state "$st" --no-color --interval 50 "$@" \
+        >"$T/live.out" 2>"$T/live.err" </dev/null &
+    wpid=$!
+}
+# Stop the live watcher (TERM, then KILL after 5s); sets wrc to its exit status.
+wstop() {
+    local i
+    kill -TERM "$wpid" 2>/dev/null
+    for i in $(seq 1 100); do
+        if ! kill -0 "$wpid" 2>/dev/null; then wait "$wpid" 2>/dev/null; wrc=$?; return; fi
+        sleep 0.05
+    done
+    kill -KILL "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null; wrc=99
+}
+watch_pid_ok() { jq -e ".pid == $2" "$1" >/dev/null 2>&1 && jq -e '.started_at | test("^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$")' "$1" >/dev/null 2>&1; }
 
 # --- wrapper ---------------------------------------------------------------
 out=$(ralph 2>&1 </dev/null); rc=$?
@@ -200,6 +246,36 @@ out=$(ralph --help 2>&1 </dev/null); rc=$?
 ck "wrapper: --help exit 0" '[ $rc -eq 0 ] && grep -q "Usage: ralph" <<<"$out"'
 out=$(ralph "$T/nope.md" --from bogus 2>&1 </dev/null); rc=$?
 ck "wrapper: unknown --from rejected before any work" '[ $rc -eq 2 ] && grep -q "unknown start phase" <<<"$out"'
+out=$(ralph --help 2>&1 </dev/null); rc=$?
+ck "wrapper: usage documents ralph watch" '[ $rc -eq 0 ] && grep -qF "ralph watch <spec.md> [--state PATH] [--once] [--no-color] [--interval MS]" <<<"$out" && grep -qF "open the read-only dashboard for the spec" <<<"$out"'
+out=$(ralph 2>&1 </dev/null); rc=$?
+ck "wrapper: no-argument usage lists the watch form" '[ $rc -eq 2 ] && grep -qF "ralph watch <spec.md>" <<<"$out"'
+out=$(ralph watch --help 2>&1 </dev/null); rc=$?
+ck "wrapper: watch --help is the dashboard help" '[ $rc -eq 0 ] && grep -q "^usage: ralph watch" <<<"$out" && grep -qF -- "--once" <<<"$out" && grep -qF "Read-only dashboard for one Ralph" <<<"$out" && ! grep -qF "Usage: ralph <spec.md>" <<<"$out"'
+out=$(ralph watch 2>&1 </dev/null); rc=$?
+ck "wrapper: watch with no arguments exits 2" '[ $rc -eq 2 ] && grep -qF "give <spec.md> or --state PATH" <<<"$out"'
+fresh
+minpath "$T/nopy" bash readlink dirname
+exp="ERROR: python3 is not on PATH. Install Python 3 to use 'ralph watch'."
+out=$(PATH="$T/nopy" "$PREFIX/bin/ralph" watch "$SPEC" --once 2>&1 </dev/null); rc=$?
+ck "wrapper: watch refuses a missing python3" '[ $rc -eq 1 ] && [ "$(wc -l <<<"$out")" -eq 1 ] && [ "$out" = "$exp" ]'
+minpath "$T/np3nojust" bash readlink dirname
+out=$(PATH="$T/np3nojust" "$PREFIX/bin/ralph" watch "$SPEC" --once 2>&1 </dev/null); rc=$?
+ck "wrapper: python3 gate precedes the just gate" '[ $rc -eq 1 ] && [ "$out" = "$exp" ] && ! grep -qF "just" <<<"$out"'
+minpath "$T/py3only" bash readlink dirname python3
+wdash; mkstate "$WST" 0 complete complete
+out=$(PATH="$T/py3only" "$PREFIX/bin/ralph" watch --state "$WST" --once --no-color 2>&1 </dev/null); rc=$?
+ck "wrapper: watch runs without just" '[ $rc -eq 0 ] && grep -qx "Ralph: feat.md  branch: ralph/feat  base: 0123456  status: complete  iteration: 0" <<<"$out" && ! grep -q "is not on PATH" <<<"$out"'
+fresh; mkstate "$ST" 0 complete complete; printf '### Task 1: a\n**Report:** done\n' > "$S/plan-revised.md"
+out=$(ralph watch "$SPEC" --once --no-color 2>&1 </dev/null); rc=$?
+direct=$(COLUMNS=100 "$CLONE/bin/ralph-watch" "$SPEC" --once --no-color 2>&1 </dev/null); rc_d=$?
+ck "wrapper: watch output is byte-identical to the dashboard" '[ $rc -eq 0 ] && [ $rc_d -eq 0 ] && [ "$out" = "$direct" ]'
+out=$(cd "$C" && ralph watch specs/feat.md --once --no-color 2>&1 </dev/null); rc=$?
+ck "watch subcommand: a relative spec path resolves" '[ $rc -eq 0 ] && grep -qx "Ralph: feat.md  branch: ralph/feat  base: 0123456  status: complete  iteration: 0" <<<"$out"'
+out=$(ralph watch --state "$T/no-such/state.json" --once 2>&1 </dev/null); rc=$?
+printf "not json\n" > "$T/bad-state.json"
+out2=$(ralph watch --state "$T/bad-state.json" --once 2>&1 </dev/null); rc2=$?
+ck "wrapper: dashboard exit statuses propagate" '[ $rc -eq 1 ] && [ "$out" = "ERROR: state file not found: $T/no-such/state.json" ] && [ $rc2 -eq 2 ] && grep -qF "ERROR: cannot parse $T/bad-state.json:" <<<"$out2"'
 
 # --- interactive brainstorm -------------------------------------------------
 fresh
@@ -226,6 +302,8 @@ mkdir -p "$S"; printf '# Reviewed\n\n## Goals\nG1. agreed with the user\n' > "$S
 out=$(ralph "$SPEC" --from plan 2>&1 </dev/null); rc=$?
 ck "--from plan: starts at plan and keeps the reviewed spec" '[ $rc -eq 0 ] && [ "$(calls)" = "omp plan 0;omp plan-testing 0;omp revise 0;omp execute 0;omp verify 0;omp verify 0;omp qodo 0;omp receive-review 0;" ]'
 ck "--from plan: brainstorm marked complete, spec untouched" '[ "$(js ".phases.brainstorm.status")" = complete ] && grep -qx "G1. agreed with the user" "$S/spec-reviewed.md" && grep -q "Starting at phase 2" <<<"$out"'
+ck "--from plan: brainstorm has finished_at but no started_at" '[ -n "$(js ".phases.brainstorm.finished_at")" ] && [ "$(js ".phases.brainstorm.started_at")" = null ]'
+ck "state: completed phases carry ordered ISO timestamps" 'jq -e ".phases.plan.started_at and .phases.plan.finished_at and (.phases.plan.started_at <= .phases.plan.finished_at)" "$ST" >/dev/null'
 fresh; STUB_FAIL_PHASE=brainstorm ralph_run
 printf '# Reviewed\n\n## Goals\nG1. recovered by hand\n' > "$S/spec-reviewed.md"
 out=$(ralph "$SPEC" --from plan 2>&1 </dev/null); rc=$?
@@ -235,13 +313,15 @@ ck "--from plan: recovers a run whose brainstorm never completed" '[ $rc -eq 0 ]
 fresh
 base=$(git -C "$R" rev-parse HEAD)
 ralph_run
-default_model="enmaas-glm-5-3/rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+default_model="enmaas-glm-5-3/rits/thinkingmachines/Inkling-2-Small"
 ck "happy: exit 0, complete at iteration 0" '[ $rc -eq 0 ] && [ "$(js .run_status)" = complete ] && [ "$(js .iteration)" = 0 ]'
 ck "happy: phase order includes plan-testing" '[ "$(calls)" = "omp brainstorm 0;omp plan 0;omp plan-testing 0;omp revise 0;omp execute 0;omp verify 0;omp verify 0;omp qodo 0;omp receive-review 0;" ]'
 ck "models: plan uses opus, execute uses glm, others use default" 'grep -qx "omp plan 0 anthropic-enmaas/claude-opus-5" "$STUB_LOG" && grep -qx "omp execute 0 enmaas-glm-5-3/rits/zai-org/glm-5-3" "$STUB_LOG" && [ "$(grep -c " $default_model$" "$STUB_LOG")" -eq 7 ]'
 ck "git: base recorded, branch checked out, nothing committed" '[ "$(js .base_commit)" = "$base" ] && [ "$(git -C "$R" branch --show-current)" = ralph/feat ] && [ "$(git -C "$R" rev-parse HEAD)" = "$base" ]'
 ck "artifacts: spec-reviewed, plan, plan-testing, revised, review" '[ -f "$S/spec-reviewed.md" ] && [ -f "$S/plan.md" ] && [ -f "$S/plan-testing.md" ] && [ -f "$S/plan-revised.md" ] && [ -f "$S/iter-0/review.md" ]'
 ck "state: plan-testing complete" '[ "$(js ".phases[\"plan-testing\"].status")" = complete ]'
+ck "state: completed phases carry ordered ISO timestamps" 'jq -e ".phases.execute.started_at and .phases.execute.finished_at and (.phases.execute.started_at <= .phases.execute.finished_at)" "$ST" >/dev/null'
+ck "state: pending phases carry no timestamps" 'jq -e "(.phases[\"fix-plan\"] | has(\"started_at\") or has(\"finished_at\")) | not" "$ST" >/dev/null'
 ck "rendered: all prompts substituted" '! grep -q "{{" "$S"/rendered/*.md'
 ck "lock released" '[ ! -e "$S/.lock" ]'
 ck "summary lists needs-discussion" 'grep -q "scope: (is X in scope?)" <<<"$out" && grep -q "Branch:      ralph/feat" <<<"$out"'
@@ -274,12 +354,22 @@ ck "qodo: ssh URL with subgroup parsed" 'jq -e ".repository == \"group/sub/repo\
 # --- loop ------------------------------------------------------------------
 fresh; STUB_STOP_AT=1 ralph_run
 ck "CONTINUE then STOP: iteration 1, complete" '[ $rc -eq 0 ] && [ "$(js .iteration)" = 1 ] && [ "$(js .run_status)" = complete ]'
+ck "history: iteration 0 recorded before rollover" '[ "$(jq -r ".history | length" "$ST")" = 1 ] && [ "$(jq -r ".history[0].iteration" "$ST")" = 0 ]'
+ck "history: finished phases preserved for the dashboard" '[ "$(jq -r ".history[0].phases.execute.status" "$ST")" = complete ] && [ "$(jq -r ".history[0].phases.brainstorm.status" "$ST")" = complete ] && [ "$(jq -r ".history[0].phases | length" "$ST")" = 9 ]'
+ck "history: timestamps preserved for finished iterations" 'jq -e ".history[0].phases.execute.started_at and .history[0].phases.execute.finished_at and .history[0].phases[\"fix-plan\"].started_at and .history[0].phases[\"fix-plan\"].finished_at" "$ST" >/dev/null'
+ck "history: reset phases drop timestamps" 'jq -e "(.phases[\"fix-plan\"] | has(\"started_at\") or has(\"finished_at\")) | not" "$ST" >/dev/null'
+ck "history: recorded_at is ISO-8601 UTC" '[ "$(jq -r ".history[0].recorded_at" "$ST" | grep -cE "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")" -eq 1 ]'
 ck "fix plan used as next execution plan" 'grep -q "^omp execute 1 " "$STUB_LOG" && grep -q "^omp fix-plan 0 " "$STUB_LOG"'
 fresh; STUB_STOP_AT=99 ralph_run
 ck "iteration limit: 10 executes, halted, exit 1" '[ $rc -eq 1 ] && [ "$(grep -c "^omp execute" "$STUB_LOG")" -eq 10 ] && [ "$(js .run_status)" = halted ] && [ "$(js .iteration)" = 9 ]'
+ck "history: ten execution passes record nine rollovers" '[ "$(jq -r ".history | length" "$ST")" = 9 ] && [ "$(jq -r ".history[8].iteration" "$ST")" = 8 ]'
+fresh; STUB_STOP_AT=2 ralph_run
+ck "history: one entry per completed iteration" '[ "$(jq -r ".history[].iteration" "$ST" | paste -sd, -)" = "0,1" ] && [ "$(jq -r ".iteration" "$ST")" = 2 ]'
 
 # --- failure and resume ----------------------------------------------------
-fresh; STUB_FAIL_PHASE=execute ralph_run; : > "$STUB_LOG"; ralph_run
+fresh; STUB_FAIL_PHASE=execute ralph_run
+ck "state: failed phase records finished_at" 'jq -e ".phases.execute.status == \"failed\" and .phases.execute.started_at and .phases.execute.finished_at" "$ST" >/dev/null'
+: > "$STUB_LOG"; ralph_run
 ck "failed phase resumes at itself" '[ $rc -eq 0 ] && [ "$(head -n 1 "$STUB_LOG" | cut -d" " -f2)" = execute ]'
 fresh; STUB_SKIP_OUTPUT=revise ralph_run
 ck "missing output fails phase" '[ $rc -eq 1 ] && grep -q "did not write $S/plan-revised.md" <<<"$out" && grep -q "Phase revise failed" <<<"$out"'
@@ -313,6 +403,59 @@ ck "spec: wildcard test_cmd refused" '[ $rc -eq 1 ] && grep -q "invalid .test_cm
 fresh; mkspec "$SPEC" ../nope; ralph_run
 ck "spec: missing repo path" '[ $rc -eq 1 ] && grep -q "does not exist" <<<"$out"'
 
+fresh; : > "$SPEC"
+exp="ERROR: Spec $SPEC has no frontmatter: file is empty."
+wspec_once "$SPEC"
+ck "watch spec: empty file is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+fresh; printf "# no frontmatter\n" > "$SPEC"
+exp="ERROR: Spec $SPEC has no frontmatter: first line must be '---'."
+wspec_once "$SPEC"
+ck "watch spec: first line not --- is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+fresh; printf -- "---\nrepo: ../repo\ntest_cmd: go test\n" > "$SPEC"
+exp="ERROR: Spec $SPEC has no closing '---' for its frontmatter."
+wspec_once "$SPEC"
+ck "watch spec: unclosed frontmatter is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+fresh; printf -- "---\ntest_cmd: go test\n---\n" > "$SPEC"
+exp="ERROR: Spec $SPEC has no 'repo:' key in its frontmatter. Add 'repo: <path to target repo>'."
+wspec_once "$SPEC"
+ck "watch spec: missing repo key is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+fresh; printf -- "---\nrepo:\nrepo: ../repo\ntest_cmd: go test\n---\n" > "$SPEC"
+exp="ERROR: Spec $SPEC has no 'repo:' key in its frontmatter. Add 'repo: <path to target repo>'."
+wspec_once "$SPEC"
+ck "watch spec: first duplicate repo key wins even when empty" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+out=$(ralph "$SPEC" 2>&1 </dev/null); rc=$?
+ck "spec: first duplicate repo key wins even when empty" '[ $rc -eq 1 ] && grep -qxF "$exp" <<<"$out" && [ ! -f "$ST" ]'
+fresh; printf -- "---\nrepo: ../repo\n---\n" > "$SPEC"
+exp="ERROR: Spec $SPEC has no 'test_cmd:' key in its frontmatter. Add the prefix of the repo's test command, e.g. 'test_cmd: go test' or 'test_cmd: python3 -m unittest'."
+wspec_once "$SPEC"
+ck "watch spec: missing test_cmd is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+fresh; mkspec "$SPEC" ../repo; printf -- "---\nrepo: ../repo\ntest_cmd: go test (unit)\n---\n" > "$SPEC"
+exp="ERROR: Spec $SPEC has an invalid 'test_cmd:' value: go test (unit). Parentheses and '*' are not allowed."
+wspec_once "$SPEC"
+ck "watch spec: parenthesised test_cmd is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+fresh; mkspec "$SPEC" ../repo; printf -- "---\nrepo: ../repo\ntest_cmd: go test *\n---\n" > "$SPEC"
+exp="ERROR: Spec $SPEC has an invalid 'test_cmd:' value: go test *. Parentheses and '*' are not allowed."
+wspec_once "$SPEC"
+ck "watch spec: wildcard test_cmd is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+fresh; mkspec "$SPEC" ../nope
+exp="ERROR: Repo path does not exist: $C/nope (from 'repo:' in $SPEC)."
+wspec_once "$SPEC"
+ck "watch spec: non-existent repo path is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+fresh; mkdir -p "$R/sub"; mkspec "$SPEC" ../repo/sub
+exp="ERROR: Repo path is not a git repository top level: $R/sub. Point 'repo:' at the repo root."
+wspec_once "$SPEC"
+ck "watch spec: repo below a git top level is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+fresh; mkspec "$C/specs/feat..x.md" ../repo
+wspec_once "$C/specs/feat..x.md"
+exp="ERROR: Spec name 'feat..x' (from the spec file name) is not valid in a git branch name. Rename the spec file."
+ck "watch spec: spec name invalid in a branch is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
+fresh; printf -- '---\nrepo: "../repo"\ntest_cmd: go test\n---\n# Spec\n' > "$SPEC"
+mkstate "$ST" 0 running active
+wspec_once "$SPEC"
+ck "watch spec: quoted repo value resolves" '[ $rc -eq 0 ] && grep -qx "Ralph: feat.md  branch: ralph/feat  base: 0123456  status: active  iteration: 0" <<<"$out" '
+wspec_once "$T/missing.md"
+exp="ERROR: Spec not found: $T/missing.md"
+ck "watch spec: missing spec file is refused" '[ $rc -eq 1 ] && [ "$out" = "$exp" ]'
 # --- special paths ---------------------------------------------------------
 fresh; X="$T/special/a b&c|d\"e'f"; mkrepo "$X/repo"; mkspec "$X/sp ec&s/feat.md" ../repo
 ST="$X/repo-ralph-work/feat/state.json"; S="$X/repo-ralph-work/feat"; R="$X/repo"; SPEC="$X/sp ec&s/feat.md"
@@ -329,15 +472,728 @@ ck "qodo locator: scp form" '[ $rc -eq 0 ] && [ "$out" = "owner/r" ]'
 git -C "$T/loc/repo" remote set-url origin "https://gitlab.com/g/sub/repo.git"
 out=$(bash -c 'source "$1/lib/agent.sh"; ralph_qodo_repo_locator "$2"' _ "$CLONE" "$T/loc/repo" 2>&1); rc=$?
 ck "qodo locator: https subgroup form" '[ $rc -eq 0 ] && [ "$out" = "g/sub/repo" ]'
+mkdir -p "$S"; jq -n '{iteration: 0, phases: {execute: {status: "complete"}}}' > "$ST"
+out=$(RALPH_STATE_FILE="$ST" bash -c 'source "$1/lib/state.sh"; ralph_start_iteration' _ "$CLONE" 2>&1); rc=$?
+ck "history: rollover of a pre-history state file starts the array" '[ $rc -eq 0 ] && [ "$(jq -r ".history[0].iteration" "$ST")" = 0 ] && [ "$(jq -r ".history[0].phases.execute.status" "$ST")" = complete ] && [ "$(jq -r ".iteration" "$ST")" = 1 ] && [ "$(jq -r ".phases.execute.status" "$ST")" = pending ]'
+mkdir -p "$S"
+out=$(RALPH_STATE_FILE="$ST" bash -c 'source "$1/lib/state.sh"; ralph_init_state /spec /repo /work /sdir branch base' _ "$CLONE" 2>&1); rc=$?
+ck "history: init writes an empty history array" 'jq -e ".history == []" "$ST" >/dev/null'
+
+# --- watch --once frame ----------------------------------------------------
+wdash; mkstate "$WST" 0 running active
+printf '### Task 1: alpha\n**Report:** done\n\n### Task 2: beta\n**Report:** _(to be filled by executor — summarize what was done)_\n\n### Task 3: gamma\n**Report:** _(to be filled by executor — summarize what was done)_\n' > "$W/plan-revised.md"
+want100=$(cat <<'WEOF'
+Ralph: feat.md  branch: ralph/feat  base: 0123456  status: active  iteration: 0
+
+Iteration 0
+  Brainstorm
+  Plan
+  Plan testing
+  Revise
+  Execute
+    Task 1: alpha
+    Task 2: beta
+    Task 3: gamma
+  Verify
+  Qodo
+  Receive review
+  Fix plan
+WEOF
+)
+
+LINES=3 wonce --no-color
+ck "watch frame: iteration 0 renders the exact frame" '[ $rc -eq 0 ] && [ "$out" = "$want100" ]'
+ck "watch frame: iteration 0 lists all nine phases in order" '[ "$(grep "^  [A-Z]" <<<"$out" | sed "s/^  //" | paste -sd, -)" = "Brainstorm,Plan,Plan testing,Revise,Execute,Verify,Qodo,Receive review,Fix plan" ]'
+ck "watch frame: tasks listed by number and title in order" '[ "$(grep "^    Task " <<<"$out" | sed "s/^    //" | paste -sd, -)" = "Task 1: alpha,Task 2: beta,Task 3: gamma" ]'
+
+cp "$WST" "$W/before"
+wonce --no-color
+ck "watch frame: --once does not create watch.pid or rewrite state" '[ $rc -eq 0 ] && cmp -s "$WST" "$W/before" && [ ! -e "$W/watch.pid" ]'
+
+wdash; mkstate "$WST" 0 running active
+printf '### Task 1: alpha\n**Report:** done\n\n### Task 2: beta\n**Report:** _(to be filled by executor — summarize what was done)_\n\n### Task 3: gamma\n**Report:** _(to be filled by executor — summarize what was done)_\n' > "$W/plan-revised.md"
+jq '.history = []' "$WST" > "$W/tmp" && mv "$W/tmp" "$WST"
+wonce --no-color; o1=$out
+jq 'del(.history)' "$WST" > "$W/tmp" && mv "$W/tmp" "$WST"
+wonce --no-color; o2=$out
+ck "watch frame: empty and absent history render only the current block" '[ "$o1" = "$want100" ] && [ "$o2" = "$want100" ] && [ "$(grep -c "^Iteration " <<<"$o1")" -eq 1 ] && [ "$(grep -c "^Iteration " <<<"$o2")" -eq 1 ]'
+
+wdash; mkstate "$WST" 1 running active
+mkdir -p "$W/iter-0"
+printf '### Task 1: fix\n**Report:** done\n' > "$W/iter-0/fix-plan.md"
+wonce --no-color
+ck "watch frame: iteration 1 lists the five loop phases in order" '[ "$(grep "^  [A-Z]" <<<"$out" | sed "s/^  //" | paste -sd, -)" = "Execute,Verify,Qodo,Receive review,Fix plan" ] && grep -qx "Iteration 1" <<<"$out"'
+
+wdash; mkdir -p "$W/iter-0"
+jq -n '{spec_path: "/specs/feat.md", branch: "ralph/feat", base_commit: "0123456789abcdef",
+  run_status: "active", iteration: 1,
+  history: [{iteration: 0, recorded_at: "2026-01-01T00:00:00Z",
+    phases: {"brainstorm":{"status":"complete"},"plan":{"status":"complete"},
+      "plan-testing":{"status":"complete"},"revise":{"status":"complete"},
+      "execute":{"status":"complete"},"verify":{"status":"complete"},
+      "qodo":{"status":"complete"},"receive-review":{"status":"complete"},
+      "fix-plan":{"status":"complete"}}}],
+  phases: {"execute":{status:"complete"},"verify":{status:"pending"},
+    "qodo":{status:"pending"},"receive-review":{status:"pending"},
+    "fix-plan":{status:"pending"}}}' > "$WST"
+printf '### Task 1: alpha\n**Report:** done\n' > "$W/plan-revised.md"
+printf '### Task 1: first fix\n**Report:** done\n' > "$W/iter-0/fix-plan.md"
+want_hist=$(cat <<'WEOF'
+Ralph: feat.md  branch: ralph/feat  base: 0123456  status: active  iteration: 1
+
+Iteration 0
+  Brainstorm
+  Plan
+  Plan testing
+  Revise
+  Execute
+    Task 1: alpha
+  Verify
+  Qodo
+  Receive review
+  Fix plan
+
+Iteration 1
+  Execute
+    Task 1: first fix
+  Verify
+  Qodo
+  Receive review
+  Fix plan
+WEOF
+)
+wonce --no-color
+ck "watch frame: history block then current block, nine then five" '[ "$out" = "$want_hist" ]'
+
+wdash; printf '{}\n' > "$WST"
+want_empty=$(cat <<'WEOF'
+Ralph: ?  branch: ?  base: ?  status: ?  iteration: 0
+
+Iteration 0
+  Brainstorm
+  Plan
+  Plan testing
+  Revise
+  Execute
+    (plan not written yet)
+  Verify
+  Qodo
+  Receive review
+  Fix plan
+WEOF
+)
+wonce --no-color
+ck "watch frame: missing header fields fall back to question marks" '[ "$out" = "$want_empty" ]'
+
+wdash; printf '{"base_commit":"abc"}\n' > "$WST"
+wonce --no-color
+ck "watch frame: short base_commit is not padded" '[ "$(head -n 1 <<<"$out")" = "Ralph: ?  branch: ?  base: abc  status: ?  iteration: 0" ]'
+
+wdash; printf '{"iteration":"0","run_status":"halted"}\n' > "$WST"
+wonce --no-color
+ck "watch frame: string iteration coerced and status read from state" '[ "$(head -n 1 <<<"$out")" = "Ralph: ?  branch: ?  base: ?  status: halted  iteration: 0" ] && grep -qx "  Brainstorm" <<<"$out"'
+
+wdash; mkstate "$WST" 0 running active
+printf '### Task 1: alpha\n**Report:** done\n\n### Task 2: beta\n**Report:** _(to be filled by executor — summarize what was done)_\n\n### Task 3: gamma\n**Report:** _(to be filled by executor — summarize what was done)_\n' > "$W/plan-revised.md"
+jq '.phases.bogus = {"status":"complete"}' "$WST" > "$W/tmp" && mv "$W/tmp" "$WST"
+wonce --no-color
+ck "watch frame: unknown phase keys are ignored" '[ "$out" = "$want100" ] && ! grep -qi "bogus" <<<"$out"'
+
+# --- watch durations -------------------------------------------------------
+wdash; mkstate "$WST" 0 complete complete
+jq '.phases.brainstorm += {started_at:"2026-01-01T00:00:00Z", finished_at:"2026-01-01T00:13:02Z"}
+    | .phases.plan += {started_at:"2026-01-01T00:20:00Z", finished_at:"2026-01-01T01:00:00Z"}
+    | .phases.execute += {started_at:"2026-01-01T01:00:00Z", finished_at:"2026-01-01T02:30:00Z"}
+    | .phases.verify += {status:"complete"}
+    | .phases.qodo += {status:"complete", finished_at:"2026-01-01T03:10:00Z"}' "$WST" > "$W/tmp" && mv "$W/tmp" "$WST"
+wonce --no-color
+ck "watch duration: completed phases carry compact durations" 'grep -qx "  Brainstorm (13m02s)" <<<"$out" && grep -qx "  Plan (40m00s)" <<<"$out" && grep -qx "  Execute (1h30m)" <<<"$out"'
+ck "watch duration: a missing start or finish omits the duration" 'grep -qx "  Verify" <<<"$out" && grep -qx "  Qodo" <<<"$out"'
+
+wdash; mkstate "$WST" 0 running active
+started_at=$(date -u -d '90 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
+jq --arg t "$started_at" '.phases.execute += {started_at:$t}' "$WST" > "$W/tmp" && mv "$W/tmp" "$WST"
+wonce --no-color
+ck "watch duration: running phase counts up" 'grep -Eq "^  Execute \([0-9]+m[0-9][0-9]s\)$" <<<"$out"'
+
+wdash; mkstate "$WST" 0 complete complete
+jq '.phases.plan += {started_at:"not-a-time", finished_at:"2026-01-01T01:00:00Z"}
+    | .phases.verify += {status:"complete", started_at:"2026-01-01T02:00:00Z", finished_at:"2026-01-01T01:00:00Z"}' "$WST" > "$W/tmp" && mv "$W/tmp" "$WST"
+wonce --no-color
+ck "watch duration: malformed or inverted stamps omit the duration" 'grep -qx "  Plan" <<<"$out" && grep -qx "  Verify" <<<"$out" && ! grep -qi traceback <<<"$out"'
+
+wdash; mkdir -p "$W/iter-0"
+jq -n '{spec_path: "/specs/feat.md", branch: "ralph/feat", base_commit: "0123456789abcdef",
+  run_status: "active", iteration: 1,
+  history: [{iteration: 0, phases: {execute: {status:"complete",
+    started_at:"2026-01-01T00:00:00Z", finished_at:"2026-01-01T01:00:00Z"}}}],
+  phases: {execute:{status:"pending"}, verify:{status:"pending"}, qodo:{status:"pending"},
+    "receive-review":{status:"pending"}, "fix-plan":{status:"pending"}}}' > "$WST"
+printf '### Task 1: alpha\n**Report:** done\n' > "$W/plan-revised.md"
+wonce --no-color
+ck "watch duration: history blocks keep their own durations" '[ "$(grep -c "^  Execute (1h00m)$" <<<"$out")" -eq 1 ]'
+
+
+wdash; mkdir -p "$W/iter-0"; printf '### Task 1: a\n**Report:** done\n' > "$W/iter-0/fix-plan.md"
+printf '{"iteration":1,"phases":{"execute":{"status":"complete"},"verify":{},"qodo":{"status":"bogus"},"receive-review":{"status":null}}}\n' > "$WST"
+wonce
+ck "watch status: unknown and missing phase statuses render pending grey" '[ $rc -eq 0 ] && grep -qxF "$ESC[38;5;244m  Verify$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m  Qodo$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m  Receive review$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m  Fix plan$ESC[0m" <<<"$out" && ! grep -qi "traceback\|keyerror" <<<"$out"'
+
+wdash
+printf '{"iteration":1,"history":[{"iteration":0,"phases":{"execute":{"status":"complete"}}}],"phases":{"execute":{"status":"pending"},"verify":{"status":"pending"},"qodo":{"status":"pending"},"receive-review":{"status":"pending"},"fix-plan":{"status":"pending"}}}\n' > "$WST"
+wonce
+ck "watch status: history entry missing phase keys renders grey" '[ $rc -eq 0 ] && grep -qxF "$ESC[38;5;244m  Brainstorm$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m  Fix plan$ESC[0m" <<<"$out" && ! grep -qi "keyerror" <<<"$out"'
+
+wdash; mkdir -p "$W/iter-0"; printf '### Task 1: a\n**Report:** done\n' > "$W/iter-0/fix-plan.md"
+mkstate "$WST" 1 complete active
+jq '.phases.verify.status = "failed" | .phases.qodo.status = "skipped" | .phases["receive-review"].status = "complete"' "$WST" > "$W/tmp" && mv "$W/tmp" "$WST"
+wonce
+ck "watch status: failed and skipped phases carry suffix and colour" 'grep -qxF "$ESC[31m  Verify (failed)$ESC[0m" <<<"$out" && grep -qxF "$ESC[33m  Qodo (skipped)$ESC[0m" <<<"$out" && grep -qxF "$ESC[32m  Execute$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m  Fix plan$ESC[0m" <<<"$out" && ! grep -qF "(failed) (failed)" <<<"$out"'
+
+wdash; mkstate "$WST" 0 complete active
+printf '### Task 3: third\n**Report:** done\n\n### Task 1: first\n**Report:** _(to be filled by executor — summarize what was done)_\n\n### Task 2: second\n' > "$W/plan-revised.md"
+wonce --no-color
+ck "watch tasks: headings keep file order" '[ "$(grep "^    Task " <<<"$out" | paste -sd"|" -)" = "    Task 3: third|    Task 1: first|    Task 2: second" ]'
+
+wdash; mkstate "$WST" 0 complete active
+printf '### Task 1: parse a:b c\n**Report:** done\n' > "$W/plan-revised.md"
+wonce --no-color
+ck "watch tasks: title containing a colon is preserved" 'grep -qxF "    Task 1: parse a:b c" <<<"$out"'
+
+wdash; mkstate "$WST" 0 complete active
+printf '# Plan\r\n\r\n### Task 1: windows line\r\n**Report:** done\r\n' > "$W/plan-revised.md"
+wonce --no-color
+ck "watch tasks: CRLF heading parsed without a carriage return" 'grep -qxF "    Task 1: windows line" <<<"$out"'
+
+wdash; mkstate "$WST" 0 complete active
+printf '### Task 1: padded   \n**Report:** done\n' > "$W/plan-revised.md"
+wonce --no-color
+ck "watch tasks: trailing whitespace stripped from the title" 'grep -qxF "    Task 1: padded" <<<"$out"'
+
+wdash; mkstate "$WST" 0 complete active
+printf '### Task 1: alpha\n**Report:** _(to be filled by executor — summarize what was done)_\n\n### Task 2: beta\n**Report:**   (to be filled later)\n' > "$W/plan-revised.md"
+wonce
+ck "watch tasks: both placeholder Report forms are incomplete" '[ $rc -eq 0 ] && grep -qxF "$ESC[38;5;244m    Task 1: alpha$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m    Task 2: beta$ESC[0m" <<<"$out"'
+
+wdash; mkstate "$WST" 0 complete active
+printf '### Task 1: shipped\n**Report:** done at 10:00\n\n### Task 2: missing\n' > "$W/plan-revised.md"
+wonce
+ck "watch tasks: filled Report is complete, missing Report is pending" 'grep -qxF "$ESC[32m    Task 1: shipped$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m    Task 2: missing$ESC[0m" <<<"$out"'
+
+wdash; mkstate "$WST" 0 complete active
+printf '**Report:** stray value\n\n### Task 1: real\n' > "$W/plan-revised.md"
+wonce
+ck "watch tasks: Report before the first heading is ignored" 'grep -qxF "$ESC[38;5;244m    Task 1: real$ESC[0m" <<<"$out" && [ "$(grep -c "    Task " <<<"$out")" -eq 1 ]'
+
+wdash; mkstate "$WST" 0 complete active
+printf '### Task 1: first-report\n**Report:** _(to be filled by executor)_\n**Report:** actually done\n' > "$W/plan-revised.md"
+wonce
+ck "watch tasks: first Report after a heading wins" 'grep -qxF "$ESC[38;5;244m    Task 1: first-report$ESC[0m" <<<"$out"'
+
+wdash; mkstate "$WST" 0 pending active
+wonce
+ck "watch tasks: missing plan renders the grey note under Execute" '[ $rc -eq 0 ] && grep -qxF "$ESC[38;5;244m    (plan not written yet)$ESC[0m" <<<"$out" && [ "$(grep -cF "(plan not written yet)" <<<"$out")" -eq 1 ] && [ "$(grep -nF "$ESC[38;5;244m  Execute$ESC[0m" <<<"$out" | cut -d: -f1)" -eq $(( $(grep -nF "$ESC[38;5;244m    (plan not written yet)$ESC[0m" <<<"$out" | cut -d: -f1) - 1 )) ]'
+
+wdash; mkstate "$WST" 0 pending active
+printf '# Revised\n' > "$W/plan-revised.md"
+wonce
+ck "watch tasks: plan without headings renders the grey no-tasks note" 'grep -qxF "$ESC[38;5;244m    (no tasks)$ESC[0m" <<<"$out" && [ "$(grep -cF "(no tasks)" <<<"$out")" -eq 1 ] && ! grep -qF "(plan not written yet)" <<<"$out"'
+
+wdash; mkstate "$WST" 0 complete active
+printf '# Plan\n\n### Task 1: full\n**Report:** done\n\n### Task 2: half-writ' > "$W/plan-revised.md"
+wonce --no-color
+ck "watch tasks: half-written trailing heading is dropped" 'grep -qxF "    Task 1: full" <<<"$out" && ! grep -q "half-writ" <<<"$out"'
+
+wdash; mkstate "$WST" 0 running active
+printf '### Task 1: alpha\n**Report:** done\n\n### Task 2: beta\n**Report:** (to be filled later)\n\n### Task 3: gamma\n**Report:** (to be filled later)\n' > "$W/plan-revised.md"
+wonce
+ck "watch tasks: first unfilled task is running while Execute runs" 'grep -qxF "$ESC[32m    Task 1: alpha$ESC[0m" <<<"$out" && grep -qxF "$ESC[1;97m    Task 2: beta$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m    Task 3: gamma$ESC[0m" <<<"$out" && [ "$(grep -cF "$ESC[1;97m    Task" <<<"$out")" -eq 1 ]'
+
+wdash; mkstate "$WST" 0 complete active
+printf '### Task 1: alpha\n**Report:** done\n\n### Task 2: beta\n**Report:** (to be filled later)\n\n### Task 3: gamma\n**Report:** (to be filled later)\n' > "$W/plan-revised.md"
+wonce
+ck "watch tasks: incomplete tasks are pending when Execute is complete" 'grep -qxF "$ESC[32m    Task 1: alpha$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m    Task 2: beta$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m    Task 3: gamma$ESC[0m" <<<"$out" && [ "$(grep -cF "$ESC[1;97m" <<<"$out")" -eq 0 ]'
+
+wdash; mkstate "$WST" 0 running active
+printf '### Task 1: alpha\n**Report:** done\n\n### Task 2: beta\n**Report:** done\n\n### Task 3: gamma\n**Report:** done\n' > "$W/plan-revised.md"
+wonce
+ck "watch tasks: running Execute with every Report filled marks no task running" 'grep -qxF "$ESC[1;97m  Execute$ESC[0m" <<<"$out" && grep -qxF "$ESC[32m    Task 1: alpha$ESC[0m" <<<"$out" && grep -qxF "$ESC[32m    Task 2: beta$ESC[0m" <<<"$out" && grep -qxF "$ESC[32m    Task 3: gamma$ESC[0m" <<<"$out" && [ "$(grep -cF "$ESC[1;97m    Task" <<<"$out")" -eq 0 ]'
+
+wdash
+printf '### Task 1: hist-done\n**Report:** done\n\n### Task 2: hist-open\n**Report:** (to be filled later)\n' > "$W/plan-revised.md"
+mkdir -p "$W/iter-0"
+printf '### Task 1: cur-done\n**Report:** done\n' > "$W/iter-0/fix-plan.md"
+printf '%s' '{"iteration":1,"history":[{"iteration":0,"phases":{"brainstorm":{"status":"complete"},"plan":{"status":"complete"},"plan-testing":{"status":"complete"},"revise":{"status":"complete"},"execute":{"status":"running"},"verify":{"status":"complete"},"qodo":{"status":"complete"},"receive-review":{"status":"complete"},"fix-plan":{"status":"complete"}}}],"phases":{"execute":{"status":"complete"},"verify":{"status":"pending"},"qodo":{"status":"pending"},"receive-review":{"status":"pending"},"fix-plan":{"status":"pending"}}}' > "$WST"
+wonce
+ck "watch tasks: history block never marks a task running" '[ "$(grep -cF "$ESC[1;97m  Execute$ESC[0m" <<<"$out")" -eq 1 ] && grep -qxF "$ESC[38;5;244m    Task 2: hist-open$ESC[0m" <<<"$out" && grep -qxF "$ESC[32m    Task 1: cur-done$ESC[0m" <<<"$out" && [ "$(grep -cF "$ESC[1;97m" <<<"$out")" -eq 1 ]'
+
+wdash; mkstate "$WST" 0 running active
+jq '.phases.verify.status = "failed" | .phases.qodo.status = "skipped"' "$WST" > "$W/tmp" && mv "$W/tmp" "$WST"
+printf '### Task 1: alpha\n**Report:** done\n\n### Task 2: beta\n**Report:** done\n\n### Task 3: gamma\n**Report:** _(to be filled by executor)_\n\n### Task 4: delta\n**Report:** _(to be filled by executor)_\n' > "$W/plan-revised.md"
+wonce
+ck "watch style: complete, running, and pending phases use the exact SGR table" 'grep -qxF "$ESC[32m  Brainstorm$ESC[0m" <<<"$out" && grep -qxF "$ESC[1;97m  Execute$ESC[0m" <<<"$out" && grep -qxF "$ESC[38;5;244m  Receive review$ESC[0m" <<<"$out"'
+ck "watch style: failed phase is red with the failed suffix" 'grep -qxF "$ESC[31m  Verify (failed)$ESC[0m" <<<"$out"'
+ck "watch style: skipped phase is yellow with the skipped suffix" 'grep -qxF "$ESC[33m  Qodo (skipped)$ESC[0m" <<<"$out"'
+wonce --no-color
+ck "watch style: --no-color emits no escape bytes" '[ $rc -eq 0 ] && ! grep -qF "$ESC[" <<<"$out" && grep -qx "  Execute" <<<"$out"'
+NO_COLOR=1 wonce
+ck "watch style: NO_COLOR=1 disables styling" '! grep -qF "$ESC[" <<<"$out"'
+NO_COLOR=1 wonce --color
+ck "watch style: --color overrides NO_COLOR" 'grep -qxF "$ESC[32m  Brainstorm$ESC[0m" <<<"$out"'
+NO_COLOR=1 wonce --color --no-color
+ck "watch style: --no-color wins over --color" '! grep -qF "$ESC[" <<<"$out"'
+NO_COLOR=0 wonce
+ck "watch style: NO_COLOR=0 (non-empty) disables styling" '! grep -qF "$ESC[" <<<"$out"'
+NO_COLOR= wonce
+ck "watch style: empty NO_COLOR keeps styling on a piped frame" 'grep -qxF "$ESC[32m  Brainstorm$ESC[0m" <<<"$out"'
+
+wdash; mkstate "$WST" 0 running active
+printf '### Task 1: alpha\n**Report:** done\n\n### Task 2: beta\n**Report:** _(to be filled by executor — summarize what was done)_\n\n### Task 3: gamma\n**Report:** _(to be filled by executor — summarize what was done)_\n' > "$W/plan-revised.md"
+COLUMNS=20 wonce --no-color
+ck "watch style: COLUMNS=20 clips every line to 20 with an ellipsis" '[ $rc -eq 0 ] && [ "$(printf "%s\n" "$out" | maxlen)" -le 20 ] && grep -q "…" <<<"$out"'
+COLUMNS=5 wonce --no-color
+want5=$(cat <<'WEOF'
+Ralp…
+
+Iter…
+  Br…
+  Pl…
+  Pl…
+  Re…
+  Ex…
+    …
+    …
+    …
+  Ve…
+  Qo…
+  Re…
+  Fi…
+WEOF
+)
+ck "watch style: COLUMNS=5 produces the exact clipped frame" '[ "$out" = "$want5" ]'
+COLUMNS=1 wonce --no-color
+ck "watch style: COLUMNS=1 emits a one-character ellipsis per non-empty line" '[ $rc -eq 0 ] && [ -z "$(printf "%s\n" "$out" | grep -v "^…$" | grep -v "^$")" ]'
+COLUMNS=0 wonce --no-color; o0=$out
+COLUMNS=abc wonce --no-color; oa=$out
+ck "watch style: COLUMNS=0 and COLUMNS=abc fall back to 100" '[ "$o0" = "$want100" ] && [ "$oa" = "$want100" ] && ! grep -q "…" <<<"$o0" && ! grep -q "…" <<<"$oa"'
+COLUMNS=5 "$CLONE/bin/ralph-watch" --state "$WST" --once > "$W/color5.out" 2>&1
+ck "watch style: truncation runs on plain text, not escape bytes" '[ "$(sed -n 4p "$W/color5.out")" = "$ESC[32m  Br…$ESC[0m" ] && [ "$(sed -n 4p "$W/color5.out" | wc -c)" -eq 17 ]'
+
+wdash
+start=$SECONDS; wonce
+ck "watch once: missing state exits 1 immediately" '[ $rc -eq 1 ] && [ "$out" = "ERROR: state file not found: $WST" ] && [ $((SECONDS - start)) -le 2 ]'
+wdash; printf "{bad\n" > "$WST"
+wonce
+ck "watch once: invalid JSON exits 2 with a parse error" '[ $rc -eq 2 ] && grep -qF "ERROR: cannot parse $WST: " <<<"$out" && ! grep -qi traceback <<<"$out" '
+wdash; printf "[]\n" > "$WST"
+wonce
+ck "watch once: non-object JSON exits 2" '[ $rc -eq 2 ] && [ "$out" = "ERROR: cannot parse $WST: state is not a JSON object" ]'
+out=$("$CLONE/bin/ralph-watch" 2>&1 </dev/null); rc=$?
+ck "watch cli: neither spec nor --state exits 2" '[ $rc -eq 2 ] && grep -qF "give <spec.md> or --state PATH" <<<"$out" '
+out=$("$CLONE/bin/ralph-watch" --state /nonexistent --bogus 2>&1 </dev/null); rc=$?
+ck "watch cli: unknown flag exits 2" '[ $rc -eq 2 ] && grep -qF "unrecognized arguments: --bogus" <<<"$out" '
+fresh; printf "# no frontmatter\n" > "$SPEC"; mkstate "$ST" 0 running active
+out=$("$CLONE/bin/ralph-watch" --state "$ST" --once --no-color 2>&1 </dev/null); rc=$?
+ck "watch cli: --state skips spec resolution" '[ $rc -eq 0 ] && grep -qx "Ralph: feat.md  branch: ralph/feat  base: 0123456  status: active  iteration: 0" <<<"$out" '
+mkdir -p "$T/rel"; printf "not json\n" > "$T/rel/state.json"
+out=$(cd "$T/rel" && "$CLONE/bin/ralph-watch" --state ./state.json --once 2>&1 </dev/null); rc=$?
+ck "watch cli: relative --state is realpath'd in the error" '[ $rc -eq 2 ] && grep -qF "ERROR: cannot parse $T/rel/state.json:" <<<"$out" && ! grep -qF "cannot parse ./state.json" <<<"$out" '
+wdash
+cpu=$( { TIMEFORMAT=%U; time COLUMNS=100 RALPH_WATCH_WAIT_MS=1000 "$CLONE/bin/ralph-watch" --state "$WST" --interval 0 >/dev/null 2>&1 </dev/null; } 2>&1 ); rc=$?
+ck "watch cli: --interval below the floor is clamped" '[ $rc -eq 1 ] && awk -v c="$cpu" "BEGIN{exit !(c+0 < 0.5)}"'
+mkdir -p "$T/big"
+jq -n '{spec_path:"/specs/feat.md",branch:"ralph/feat",base_commit:"0123456789abcdef",run_status:"running",iteration:1,current_phase:"execute",phases:{"execute":{"status":"running"}},history:[range(0;2000)|{iteration:1,recorded_at:"2026-01-01T00:00:00Z",phases:{"execute":{"status":"complete"},"verify":{"status":"complete"},"qodo":{"status":"complete"},"receive-review":{"status":"complete"},"fix-plan":{"status":"complete"}}}]}' > "$T/big/state.json"
+"$CLONE/bin/ralph-watch" --state "$T/big/state.json" --once 2>/dev/null | head -n 1 > "$T/big/first"; rc=${PIPESTATUS[0]}
+ck "watch cli: a closed stdout pipe exits 0" '[ $rc -eq 0 ] && grep -qx "Ralph: feat.md  branch: ralph/feat  base: 0123456  status: running  iteration: 1" "$T/big/first" '
+wdash; mkstate "$WST" 0 running active
+printf '### Task 1: alpha\n**Report:** done\n\n### Task 2: beta\n**Report:** _(to be filled by executor — summarize what was done)_\n\n### Task 3: gamma\n**Report:** _(to be filled by executor — summarize what was done)_\n' > "$W/plan-revised.md"
+printf '{"pid": %d, "started_at": "2026-01-01T00:00:00Z"}\n' $$ > "$W/watch.pid"
+cp "$W/watch.pid" "$W/before"
+wonce --no-color
+ck "watch once: a live watch.pid is ignored" '[ $rc -eq 0 ] && grep -qx "Iteration 0" <<<"$out" && ! grep -q "already running" <<<"$out" && cmp -s "$W/watch.pid" "$W/before" '
+
+# --- watch live helper units -----------------------------------------------
+cat > "$T/watch_units.py" <<'PYEOF'
+import json, os, runpy, sys
+mod = runpy.run_path(os.environ["WATCH_BIN"], run_name="ralph_watch")
+state_ok, state_bad, spec_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+Line = mod["Line"]
+lines = lambda n, running=-1: [Line(f"L{i}", "running" if i == running else "pending") for i in range(n)]
+rows = [f"L{i}" for i in range(10)]
+print(json.dumps({
+    "quits": [list(mod["apply_key"](k, 7, 10, 100)) for k in ("q", "Q", "\x03")],
+    "clamp": [list(mod["apply_key"](*a)) for a in (("\x1b[A",0,10,100),("\x1b[B",100,10,100),("\x1b[A",0,10,0),("\x1b[B",0,10,0))],
+    "unknown": list(mod["apply_key"]("x", 5, 10, 100)),
+    "page": [list(mod["apply_key"](*a)) for a in (("\x1b[6~",0,10,100),("\x1b[5~",10,10,100),("\x1b[6~",95,10,100))],
+    "page_floor": [list(mod["apply_key"](*a)) for a in (("\x1b[6~",0,0,100),("\x1b[5~",2,-3,100))],
+    "center": [mod["initial_offset"](lines(100, running=50), 10), mod["initial_offset"](lines(100, running=3), 10), mod["initial_offset"](lines(100, running=99), 10), mod["initial_offset"](lines(100), 10), mod["initial_offset"](lines(100, running=50), 0), mod["initial_offset"](lines(5, running=2), 10)],
+    "viewport": [["|".join(v), o] for v, o in (mod["viewport"](rows,3,3), mod["viewport"](rows,99,3), mod["viewport"](rows,-4,3), mod["viewport"](rows,9,0), mod["viewport"]([],5,3))],
+    "home_end": [mod["apply_key"]("\x1b[H", 5, 10, 100)[0], mod["apply_key"]("\x1b[F", 5, 10, 100)[0], mod["apply_key"]("\x1b[1~", 5, 10, 100)[0], mod["apply_key"]("\x1b[4~", 5, 10, 100)[0]],
+    "poll_ok": (lambda f: [str(f is not None).lower(), f[0].text, f[0].status, any(l.status == "running" for l in f)])(mod["poll_frame"](state_ok, spec_dir)),
+    "poll_bad": mod["poll_frame"](state_bad, spec_dir) is None,
+    "poll_none": mod["poll_frame"](state_ok + ".absent", spec_dir) is None,
+}))
+PYEOF
+fresh; mkdir -p "$S"; mkstate "$ST" 0 running running; printf "not json" > "$ST.bad"
+watch_units
+ck "watch keys: q, Q, and Ctrl-C quit with the offset unchanged" '[ "$(jq -c .quits <<<"$units")" = "[[7,true],[7,true],[7,true]]" ]'
+ck "watch keys: Up/Down clamp at zero and max_offset" '[ "$(jq -c .clamp <<<"$units")" = "[[0,false],[100,false],[0,false],[0,false]]" ]'
+ck "watch keys: an unbound key neither scrolls nor quits" '[ "$(jq -c .unknown <<<"$units")" = "[5,false]" ]'
+ck "watch keys: PageDown/PageUp move exactly one height" '[ "$(jq -c .page <<<"$units")" = "[[10,false],[0,false],[100,false]]" ]'
+ck "watch keys: page step floors the height at one" '[ "$(jq -c .page_floor <<<"$units")" = "[[1,false],[1,false]]" ]'
+ck "watch viewport: initial offset centres the running line and clamps" '[ "$(jq -c .center <<<"$units")" = "[45,0,90,0,0,0]" ]'
+ck "watch viewport: slices by height and clamps the offset" '[ "$(jq -c .viewport <<<"$units")" = "[[\"L3|L4|L5\",3],[\"L7|L8|L9\",7],[\"L0|L1|L2\",0],[\"L9\",9],[\"\",0]]" ]'
+ck "watch keys: Home and End jump to the frame edges" '[ "$(jq -c .home_end <<<"$units")" = "[0,100,0,100]" ]'
+ck "watch live: poll_frame renders a readable state" '[ "$(jq -c .poll_ok <<<"$units")" = "[\"true\",\"Ralph: feat.md  branch: ralph/feat  base: 0123456  status: running  iteration: 0\",\"plain\",true]" ]'
+ck "watch live: poll_frame returns None for malformed or missing state" '[ "$(jq -c .poll_bad <<<"$units")" = true ] && [ "$(jq -c .poll_none <<<"$units")" = true ]'
 
 # --- slash command ---------------------------------------------------------
+
 ck "command: /ralph installed and uses no bash deadline" 'grep -q "timeout: 0" "$OMPDIR/commands/ralph.md" && grep -q "^description:" "$OMPDIR/commands/ralph.md"'
 
+
+# --- watch autostart -------------------------------------------------------
+mkdir -p "$T/gnt"
+printf '%s\n' '#!/usr/bin/env bash' 'set -u' '[ -n "${GT_ENV_LOG:-}" ] && printf "%s\n" "${RALPH_WATCH_WAIT_MS:-}" >> "$GT_ENV_LOG"' 'printf "%s\n" "$@" >> "${GT_LOG:?}"' '[ -n "${GT_FAIL:-}" ] && exit 1' 'exit 0' > "$T/gnt/gnome-terminal"
+chmod +x "$T/gnt/gnome-terminal"
+export GT_LOG="$T/gt.log"
+WSPEC="$T/specs/feat.md"
+wspawn() { # wspawn SPEC_DIR [VAR=VALUE ...]
+    local d="$1"; shift
+    ( unset RALPH_WATCH DISPLAY WAYLAND_DISPLAY
+      local kv; for kv in "$@"; do export "$kv"; done
+      export RALPH_INSTALL_DIR="$CLONE" GT_LOG
+      PATH="${WPATH:-$PATH}" "$BASH" -euo pipefail -c \
+        'source "$1/lib/watch.sh"; ralph_watch_autostart "$2" "$3" feat' \
+        _ "$CLONE" "$WSPEC" "$d" )
+}
+
+mkdir -p "$T/wd1"
+out=$(PATH="$T/gnt:$PATH" wspawn "$T/wd1" DISPLAY=:0 2>&1); rc=$?
+ck "watch autostart: auto opens one window when DISPLAY is set" '[ $rc -eq 0 ] && [ -z "$out" ] && [ "$(grep -c "^--window$" "$GT_LOG")" -eq 1 ]'
+mkdir -p "$T/wd2"
+: > "$GT_LOG"
+out=$(PATH="$T/gnt:$PATH" wspawn "$T/wd2" DISPLAY= WAYLAND_DISPLAY=wayland-0 2>&1); rc=$?
+ck "watch autostart: auto opens one window when only WAYLAND_DISPLAY is set" '[ $rc -eq 0 ] && [ "$(grep -c "^--window$" "$GT_LOG")" -eq 1 ]'
+mkdir -p "$T/wd3"
+: > "$GT_LOG"
+out=$(PATH="$T/gnt:$PATH" wspawn "$T/wd3" 2>&1); rc=$?
+ck "watch autostart: auto is a silent no-op without a display" '[ $rc -eq 0 ] && [ -z "$out" ] && [ ! -s "$GT_LOG" ]'
+mkdir -p "$T/wd4"
+: > "$GT_LOG"
+for v in 0 no false; do out=$(PATH="$T/gnt:$PATH" wspawn "$T/wd4" RALPH_WATCH=$v DISPLAY=:0 2>&1); rc=$?; [ $rc -eq 0 ] || break; done
+ck "watch autostart: 0/no/false disable the window even with a display" '[ $rc -eq 0 ] && [ -z "$out" ] && [ ! -s "$GT_LOG" ]'
+mkdir -p "$T/wd5"
+: > "$GT_LOG"
+for v in 1 yes true; do out=$(PATH="$T/gnt:$PATH" wspawn "$T/wd5" RALPH_WATCH=$v 2>&1); rc=$?; [ $rc -eq 0 ] || break; done
+ck "watch autostart: 1/yes/true force the window without a display" '[ $rc -eq 0 ] && [ "$(grep -c "^--window$" "$GT_LOG")" -eq 3 ]'
+mkdir -p "$T/wd6"
+: > "$GT_LOG"
+PATH="$T/gnt:$PATH" wspawn "$T/wd6" RALPH_WATCH=maybe DISPLAY=:0; first=$(grep -c "^--window$" "$GT_LOG"); : > "$GT_LOG"; PATH="$T/gnt:$PATH" wspawn "$T/wd6" RALPH_WATCH=maybe
+ck "watch autostart: unknown value falls back to the display check" '[ "$first" -eq 1 ] && [ ! -s "$GT_LOG" ]'
+mkdir -p "$T/wd7"
+: > "$GT_LOG"
+out=$(PATH="$T/gnt:$PATH" wspawn "$T/wd7" RALPH_WATCH=1 2>&1); rc=$?
+ck "watch autostart: spawn argv is exactly the documented vector" '[ $rc -eq 0 ] && [ "$(tr "\n" "|" < "$GT_LOG")" = "--window|--title=Ralph: feat|--|$CLONE/bin/ralph-watch|--color|$WSPEC|" ]'
+mkdir -p "$T/wd12"
+: > "$GT_LOG"
+out=$(PATH="$T/gnt:$PATH" wspawn "$T/wd12" RALPH_WATCH=1 RALPH_WATCH_COLOR=0 2>&1); rc=$?
+ck "watch autostart: RALPH_WATCH_COLOR=0 omits --color" '[ $rc -eq 0 ] && [ "$(grep -c "^--window$" "$GT_LOG")" -eq 1 ] && ! grep -qx -- "--color" "$GT_LOG"'
+mkdir -p "$T/empty"
+: > "$GT_LOG"
+out=$(PATH="$T/empty" wspawn "$T/wd8" RALPH_WATCH=1 2>&1); rc=$?
+ck "watch autostart: missing gnome-terminal warns once and returns 0" '[ $rc -eq 0 ] && [ "$(grep -c "^WARNING:" <<<"$out")" -eq 1 ] && [ "$out" = "WARNING: gnome-terminal not found; no dashboard window. Run it yourself: ralph watch --color $WSPEC" ] && [ ! -s "$GT_LOG" ]'
+mkdir -p "$T/wd9"
+: > "$GT_LOG"
+out=$(PATH="$T/gnt:$PATH" wspawn "$T/wd9" RALPH_WATCH=1 GT_FAIL=1 2>&1); rc=$?
+ck "watch autostart: failed spawn warns once and returns 0" '[ $rc -eq 0 ] && [ "$(grep -c "^WARNING:" <<<"$out")" -eq 1 ] && [ "$out" = "WARNING: could not open the dashboard window. Run it yourself: ralph watch --color $WSPEC" ] && [ "$(grep -c "^--window$" "$GT_LOG")" -eq 1 ]'
+mkdir -p "$T/wd10"
+printf '{"pid": %d, "started_at": "2026-01-01T00:00:00Z"}\n' $$ > "$T/wd10/watch.pid"
+: > "$GT_LOG"
+out=$(PATH="$T/gnt:$PATH" wspawn "$T/wd10" RALPH_WATCH=1 2>&1); rc=$?
+ck "watch autostart: a live watch.pid suppresses the window" '[ $rc -eq 0 ] && [ -z "$out" ] && [ ! -s "$GT_LOG" ]'
+mkdir -p "$T/wd11"
+printf '{"pid": %d, "started_at": "2026-01-01T00:00:00Z"}\n' "$(cat /proc/sys/kernel/pid_max)" > "$T/wd11/watch.pid"
+out1=$(PATH="$T/gnt:$PATH" wspawn "$T/wd11" RALPH_WATCH=1 2>&1); rc=$?
+stale1=$(grep -c "^--window$" "$GT_LOG"); : > "$GT_LOG"
+printf "not json" > "$T/wd11/watch.pid"
+out2=$(PATH="$T/gnt:$PATH" wspawn "$T/wd11" RALPH_WATCH=1 2>&1); rc2=$?
+stale2=$(grep -c "^--window$" "$GT_LOG")
+ck "watch autostart: a stale or unreadable watch.pid still spawns" '[ $rc -eq 0 ] && [ $rc2 -eq 0 ] && [ -z "$out1" ] && [ -z "$out2" ] && [ "$stale1" -eq 1 ] && [ "$stale2" -eq 1 ]'
+fresh; : > "$GT_LOG"
+PATH="$T/gnt:$PATH" RALPH_WATCH=1 GT_LOG="$GT_LOG" ralph_run
+ck "watch autostart: a run opens exactly one window and exits 0" '[ $rc -eq 0 ] && [ "$(grep -c "^--window$" "$GT_LOG")" -eq 1 ] && [ "$(grep -cF "$CLONE/bin/ralph-watch" "$GT_LOG")" -eq 1 ] && ! grep -q "^WARNING:" <<<"$out" && [ "$(js .run_status)" = complete ]'
+: > "$GT_LOG"
+PATH="$T/gnt:$PATH" RALPH_WATCH=1 GT_LOG="$GT_LOG" ralph_run
+ck "watch autostart: a completed rerun opens no window" '[ $rc -eq 0 ] && grep -q "Ralph.s Loop: complete" <<<"$out" && [ "$(js .run_status)" = complete ] && [ ! -s "$GT_LOG" ]'
+fresh; : > "$GT_LOG"; : > "$T/gt.env"
+out=$(PATH="$T/gnt:$PATH" RALPH_WATCH=1 GT_LOG="$GT_LOG" GT_ENV_LOG="$T/gt.env" ralph prepare "$SPEC" 2>&1 </dev/null); prc=$?
+ck "watch autostart: prepare opens the dashboard with the pre-state wait" '[ $prc -eq 0 ] && [ "$(grep -c "^--window$" "$GT_LOG")" -eq 1 ] && [ "$(grep -cF "$CLONE/bin/ralph-watch" "$GT_LOG")" -eq 1 ] && [ "$(cat "$T/gt.env")" = 86400000 ]'
+fresh; : > "$GT_LOG"
+out=$(PATH="$T/gnt:$PATH" RALPH_WATCH=0 GT_LOG="$GT_LOG" ralph prepare "$SPEC" 2>&1 </dev/null); prc=$?
+ck "watch autostart: prepare respects RALPH_WATCH=0" '[ $prc -eq 0 ] && [ ! -s "$GT_LOG" ]'
+fresh; : > "$GT_LOG"
+PATH="$T/gnt:$PATH" RALPH_WATCH=1 GT_FAIL=1 GT_LOG="$GT_LOG" ralph_run
+ck "watch autostart: a failed window leaves the run complete" '[ $rc -eq 0 ] && [ "$(js .run_status)" = complete ] && [ "$(js '.phases.execute.status')" = complete ] && [ "$(grep -c "could not open the dashboard window" <<<"$out")" -eq 1 ] && [ -f "$S/iter-0/review.md" ]'
+
+# --- watch lifecycle -------------------------------------------------------
+wdash; mkstate "$WST" 0 running active
+wstart "$WST"
+waitfor '[ -s "$W/watch.pid" ]'
+ck "watch pid: live run claims watch.pid with its own pid and a UTC timestamp" '[ "$(jq -r .pid "$W/watch.pid")" = "$wpid" ] && watch_pid_ok "$W/watch.pid" "$wpid"'
+wstop
+
+wdash; mkstate "$WST" 0 running active
+printf '{"pid": %d, "started_at": "2026-01-01T00:00:00Z"}\n' $$ > "$W/watch.pid"
+cp "$W/watch.pid" "$W/before"
+out=$(RALPH_WATCH_WAIT_MS=2000 timeout 5 "$CLONE/bin/ralph-watch" --state "$WST" --no-color </dev/null 2>&1); rc=$?
+ck "watch pid: live owner refuses a second watcher and keeps the file" '[ $rc -eq 0 ] && [ "$out" = "ralph watch already running (pid $$)" ] && cmp -s "$W/watch.pid" "$W/before"'
+
+W="$T/wd3/deep/nested"; WST="$W/state.json"; rm -rf "$T/wd3"
+out=$(RALPH_WATCH_WAIT_MS=1000 timeout 5 "$CLONE/bin/ralph-watch" --state "$WST" --no-color --interval 50 </dev/null 2>&1); rc=$?
+ck "watch pid: a missing spec dir is created and released on the wait deadline" '[ $rc -eq 1 ] && [ -d "$W" ] && [ ! -e "$W/watch.pid" ] && grep -qF "ERROR: no state file at $WST after 1s." <<<"$out"'
+
+wdash; mkstate "$WST" 0 running active
+dead=$(cat /proc/sys/kernel/pid_max)
+printf '{"pid": %d, "started_at": "2026-01-01T00:00:00Z"}\n' "$dead" > "$W/watch.pid"
+wstart "$WST"
+waitfor 'watch_pid_ok "$W/watch.pid" "$wpid"'
+ck "watch pid: a stale dead pid is replaced" 'watch_pid_ok "$W/watch.pid" "$wpid" && ! grep -q "already running" "$T/live.out"'
+wstop
+
+wdash; mkstate "$WST" 0 running active
+printf "not json" > "$W/watch.pid"
+wstart "$WST"
+waitfor 'watch_pid_ok "$W/watch.pid" "$wpid"'
+ck "watch pid: a non-JSON pid file is replaced" 'watch_pid_ok "$W/watch.pid" "$wpid" && ! grep -q "already running" "$T/live.out"'
+wstop
+
+wdash; mkstate "$WST" 0 running active
+printf '{"pid": "%d", "started_at": "2026-01-01T00:00:00Z"}\n' $$ > "$W/watch.pid"
+wstart "$WST"
+waitfor 'watch_pid_ok "$W/watch.pid" "$wpid"'
+ck "watch pid: a string pid is treated as stale" 'watch_pid_ok "$W/watch.pid" "$wpid" && ! grep -q "already running" "$T/live.out"'
+wstop
+
+wdash; mkstate "$WST" 0 running active
+absent_ok=0; absent_live=0
+printf '{"started_at": "2026-01-01T00:00:00Z"}\n' > "$W/watch.pid"
+wstart "$WST"
+waitfor 'watch_pid_ok "$W/watch.pid" "$wpid"' && absent_ok=1
+absent_live=$(grep -c "already running" "$T/live.out")
+wstop
+array_ok=0
+printf '[123]\n' > "$W/watch.pid"
+wstart "$WST"
+waitfor 'watch_pid_ok "$W/watch.pid" "$wpid"' && array_ok=1
+ck "watch pid: an absent pid or non-object JSON is replaced" '[ "$absent_ok" -eq 1 ] && [ "$absent_live" -eq 0 ] && [ "$array_ok" -eq 1 ] && ! grep -q "already running" "$T/live.out"'
+wstop
+
+
+fresh
+out=$(COLUMNS=200 LINES=60 RALPH_WATCH_WAIT_MS=1000 timeout 5 "$CLONE/bin/ralph-watch" "$SPEC" --no-color --interval 50 </dev/null 2>"$T/e"); rc=$?
+ck "watch live: missing state draws the waiting frame once, then exits 1 with the spec hint" '[ $rc -eq 1 ] && [ "$(grep -cxF "Waiting for $ST…" <<<"$out")" -eq 1 ] && [ "$(cat "$T/e")" = "ERROR: no state file at $ST after 1s. Start the loop first: ralph $SPEC" ] && ! grep -qF "$ESC[?1049h" <<<"$out"'
+
+mkdir -p "$T/w sp"; WST="$T/w sp/state.json"; q="'$WST'"
+out=$(RALPH_WATCH_WAIT_MS=1000 timeout 5 "$CLONE/bin/ralph-watch" --state "$WST" --no-color --interval 50 </dev/null 2>"$T/e"); rc=$?
+ck "watch live: --state hint shell-quotes a path containing a space" '[ $rc -eq 1 ] && grep -qF "ERROR: no state file at $WST after 1s. Start the loop first: ralph watch --state $q" "$T/e"'
+
+wdash
+RALPH_WATCH_WAIT_MS=30000 wstart "$WST"
+waitfor_file "$T/live.out" "Waiting for $WST"
+mkstate "$WST" 0 running active
+waitfor_file "$T/live.out" "Ralph: feat.md"
+ck "watch live: state appearing after start switches frames without a restart" '[ "$(grep -n "^Waiting for " "$T/live.out" | cut -d: -f1)" -lt "$(grep -n "^Ralph: " "$T/live.out" | cut -d: -f1)" ] && grep -qxF "    (plan not written yet)" "$T/live.out"'
+wstop
+
+wdash; printf '{bad\n' > "$WST"
+RALPH_WATCH_WAIT_MS=30000 wstart "$WST"
+waitfor_file "$T/live.out" "Waiting for $WST"
+mkstate "$WST" 0 running active
+waitfor_file "$T/live.out" "Ralph: feat.md"
+ck "watch live: a malformed state at launch retries until it becomes readable" '[ "$(grep -c "^Waiting for " "$T/live.out")" -ge 1 ] && [ "$(grep -c "^Ralph: " "$T/live.out")" -ge 1 ] && kill -0 "$wpid" && [ ! -s "$T/live.err" ]'
+wstop
+ck "watch live: malformed launch exits cleanly on SIGTERM" '[ "$wrc" -eq 0 ]'
+
+wdash; mkstate "$WST" 0 running active
+RALPH_WATCH_WAIT_MS=30000 wstart "$WST"
+waitfor_file "$T/live.out" "status: active"
+h1=$(grep -c "^Ralph: " "$T/live.out")
+printf '{"iteration": 0, "phases":' > "$WST"
+sleep 0.5
+h2=$(grep -c "^Ralph: " "$T/live.out")
+kept=0
+[ "$h1" -eq 1 ] && [ "$h2" -eq "$h1" ] && kill -0 "$wpid" && [ ! -s "$T/live.err" ] && kept=1
+mkstate "$WST" 0 complete halted
+waitfor_file "$T/live.out" "status: halted"
+ck "watch live: malformed state keeps the last good frame and recovers" '[ "$kept" -eq 1 ] && [ "$(grep -c "^Ralph: " "$T/live.out")" -eq 2 ]'
+wstop
+
+wdash; mkstate "$WST" 0 complete complete
+out=$(COLUMNS=200 LINES=60 RALPH_WATCH_WAIT_MS=200 timeout 2 "$CLONE/bin/ralph-watch" --state "$WST" --no-color --interval 50 </dev/null 2>"$T/e"); rc=$?
+ck "watch live: a complete run renders once and exits" '[ $rc -eq 0 ] && [ "$(grep -cxF "Ralph: feat.md  branch: ralph/feat  base: 0123456  status: complete  iteration: 0" <<<"$out")" -eq 1 ] && grep -qxF "Iteration 0" <<<"$out" && [ ! -s "$T/e" ]'
+
+wdash; mkstate "$WST" 0 running halted
+out=$(COLUMNS=200 LINES=60 RALPH_WATCH_WAIT_MS=200 timeout 2 "$CLONE/bin/ralph-watch" --state "$WST" --no-color --interval 50 </dev/null 2>"$T/e"); rc=$?
+ck "watch live: a halted run renders once and exits" '[ $rc -eq 0 ] && [ "$(grep -cxF "Ralph: feat.md  branch: ralph/feat  base: 0123456  status: halted  iteration: 0" <<<"$out")" -eq 1 ] && [ ! -s "$T/e" ]'
+
+cat > "$T/pty_watch.py" <<'PYEOF'
+import fcntl, os, pty, select, signal, struct, sys, termios, time
+
+bin_path, state = sys.argv[1], sys.argv[2]
+mode = sys.argv[3] if len(sys.argv) > 3 else ""
+pid, fd = pty.fork()
+if pid == 0:
+    if mode in ("resize", "scroll"):
+        os.environ.pop("COLUMNS", None)
+        os.environ.pop("LINES", None)
+    else:
+        os.environ["COLUMNS"] = "200"
+        os.environ["LINES"] = "60"
+    os.execv(bin_path, [bin_path, "--state", state, "--no-color", "--interval", "50"])
+
+if mode in ("resize", "scroll"):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+
+def drain(deadline, needle=None):
+    """Read pty bytes until deadline, EOF, or needle; return what arrived."""
+    buf = b""
+    while time.time() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.05)
+        if not ready:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if needle is not None and needle in buf:
+            break
+    return buf
+
+out = drain(time.time() + 5, b"Ralph: ")
+if mode == "winch":
+    os.kill(pid, signal.SIGWINCH)
+    out += drain(time.time() + 5, b"\x1b[H\x1b[2J")
+    sys.stdout.write("CLEARS %d\n" % out.count(b"\x1b[H\x1b[2J"))
+if mode == "resize":
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 40, 0, 0))
+    os.kill(pid, signal.SIGWINCH)
+    needle = b"Ralph: feat.md  branch: ralph/feat  bas\xe2\x80\xa6"
+    out += drain(time.time() + 5, needle)
+    sys.stdout.write("TRUNC %d\n" % out.count(needle))
+os.write(fd, b"q")
+tail = drain(time.time() + 5, b"Press Enter")
+os.write(fd, b"\r")
+tail += drain(time.time() + 5)
+sys.stdout.write("RESTORE %d\n" % tail.count(b"\x1b[?25h\x1b[?1049l"))
+sys.stdout.write("CLEAR3 %d\n" % tail.count(b"\x1b[2J\x1b[3J\x1b[H"))
+if mode == "scroll":
+    sys.stdout.write("DUMP %d\n" % tail.count(b"Task 60"))
+status = None
+deadline = time.time() + 5
+while time.time() < deadline:
+    got, st = os.waitpid(pid, os.WNOHANG)
+    if got:
+        status = st
+        break
+    time.sleep(0.05)
+if status is None:
+    os.kill(pid, signal.SIGKILL)
+    _, status = os.waitpid(pid, 0)
+code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
+sys.stdout.write("RC %d\n" % code)
+PYEOF
+
+wdash; mkstate "$WST" 0 running active
+wstart "$WST"
+waitfor 'watch_pid_ok "$W/watch.pid" "$wpid"'
+sleep 0.2
+wstop
+ck "watch live: SIGTERM removes watch.pid and exits 0" '[ "$wrc" -eq 0 ] && [ ! -e "$W/watch.pid" ] && [ ! -s "$T/live.err" ]'
+
+wdash
+out=$(RALPH_WATCH_WAIT_MS=30000 timeout --preserve-status -s INT 2 "$CLONE/bin/ralph-watch" --state "$WST" --no-color --interval 50 </dev/null 2>&1); rc=$?
+ck "watch live: SIGINT removes watch.pid and exits 0" '[ $rc -eq 0 ] && grep -qF "Waiting for $WST" <<<"$out" && [ ! -e "$W/watch.pid" ]'
+
+wdash; mkstate "$WST" 0 running active
+out=$(timeout 20 python3 "$T/pty_watch.py" "$CLONE/bin/ralph-watch" "$WST"); rc=$?
+ck "watch live: q in a real terminal exits 0 and removes watch.pid" '[ $rc -eq 0 ] && grep -qx "RC 0" <<<"$out" && [ ! -e "$W/watch.pid" ]'
+ck "watch live: q restores the cursor and primary screen" '[ "$(awk "/^RESTORE /{print \$2}" <<<"$out")" -eq 1 ]'
+
+out=$(timeout 20 python3 "$T/pty_watch.py" "$CLONE/bin/ralph-watch" "$WST" winch); rc=$?
+ck "watch live: SIGWINCH redraws the frame" '[ "$(awk "/^CLEARS /{print \$2}" <<<"$out")" -ge 2 ] && grep -qx "RC 0" <<<"$out"'
+
+wdash; mkstate "$WST" 0 running active
+out=$(timeout 20 python3 "$T/pty_watch.py" "$CLONE/bin/ralph-watch" "$WST" resize); rc=$?
+ck "watch live: TIOCSWINSZ re-measures the frame" '[ $rc -eq 0 ] && [ "$(awk "/^TRUNC /{print \$2}" <<<"$out")" -ge 1 ] && grep -qx "RC 0" <<<"$out" && [ ! -e "$W/watch.pid" ]'
+
+wdash; mkstate "$WST" 0 running active
+{ for i in $(seq 1 60); do printf '### Task %d: task %d\n**Report:** _(to be filled by executor)_\n\n' "$i" "$i"; done; } > "$W/plan-revised.md"
+out=$(timeout 20 python3 "$T/pty_watch.py" "$CLONE/bin/ralph-watch" "$WST" scroll); rc=$?
+ck "watch live: q dumps the full frame for native scrolling" '[ $rc -eq 0 ] && [ "$(awk "/^DUMP /{print \$2}" <<<"$out")" -ge 1 ] && [ "$(awk "/^CLEAR3 /{print \$2}" <<<"$out")" -ge 1 ] && grep -qx "RC 0" <<<"$out" && [ ! -e "$W/watch.pid" ]'
+
+wdash; W1="$W"; WST1="$WST"; mkstate "$WST1" 0 running active
+wdash; W2="$W"; WST2="$WST"; mkstate "$WST2" 0 running active
+wstart "$WST1"; p1=$wpid
+wstart "$WST2"; p2=$wpid
+waitfor '[ -s "$W1/watch.pid" ] && [ -s "$W2/watch.pid" ]'
+ck "watch live: two specs keep independent pid files" 'kill -0 "$p1" && kill -0 "$p2" && [ "$p1" != "$p2" ] && [ "$(jq -r .pid "$W1/watch.pid")" = "$p1" ] && [ "$(jq -r .pid "$W2/watch.pid")" = "$p2" ]'
+kill -TERM "$p1" "$p2"; wait "$p1" "$p2" 2>/dev/null
+
+wdash; mkstate "$WST" 0 running active
+wstart "$WST"
+waitfor '[ -s "$W/watch.pid" ]'
+first=$(jq -r .pid "$W/watch.pid")
+out=$(RALPH_WATCH_WAIT_MS=2000 timeout 5 "$CLONE/bin/ralph-watch" --state "$WST" --no-color </dev/null 2>&1); rc=$?
+ck "watch live: a second watcher for the same spec exits 0" '[ $rc -eq 0 ] && [ "$out" = "ralph watch already running (pid $first)" ] && [ "$(jq -r .pid "$W/watch.pid")" = "$first" ] && kill -0 "$first"'
+wstop
+# --- phase-1 extension -----------------------------------------------------
+if command -v node >/dev/null 2>&1; then
+    cp "$CLONE/extensions/phase1-max-thinking.js" "$T/phase1.mjs"
+    cat > "$T/phase1_test.mjs" <<'JSEOF'
+import { pathToFileURL } from "node:url";
+
+const mod = await import(pathToFileURL(process.argv[2]).href);
+const handlers = {};
+const pi = { on: (name, fn) => { handlers[name] = fn; } };
+mod.default(pi);
+const context = (id) => ({ sessionManager: { getSessionId: () => id } });
+const clean = (value) => (value === undefined ? null : value);
+const out = {};
+
+const one = context("s1");
+out.marker = clean(await handlers.input({ text: "Ralph's Loop — Phase 1" }, one));
+out.prose = clean(await handlers.input({ text: "hello" }, one));
+out.slash = clean(await handlers.input({ text: "/exit" }, one));
+out.indented = clean(await handlers.input({ text: "  /hotkeys" }, one));
+out.already = clean(await handlers.input({ text: "hello ultrathink" }, one));
+await handlers.tool_call({ toolName: "write", input: { path: "/x/spec-reviewed.md" } }, one);
+out.afterSpec = clean(await handlers.input({ text: "hello" }, one));
+
+const two = context("s2");
+await handlers.input({ text: "Phase 1 — interactive brainstorm" }, two);
+await handlers.tool_call({ toolName: "bash", input: { command: "ralph spec.md --from plan" } }, two);
+out.afterLoop = clean(await handlers.input({ text: "hello" }, two));
+
+console.log(JSON.stringify(out));
+JSEOF
+    out=$(node "$T/phase1_test.mjs" "$T/phase1.mjs" 2>&1); rc=$?
+    ck "extension: phase-1 marker is not rewritten" '[ $rc -eq 0 ] && [ "$(jq -r .marker <<<"$out")" = null ]'
+    ck "extension: prose gets ultrathink during phase 1" '[ "$(jq -r .prose.text <<<"$out")" = "hello ultrathink" ]'
+    ck "extension: slash commands are never rewritten" '[ "$(jq -r .slash <<<"$out")" = null ] && [ "$(jq -r .indented <<<"$out")" = null ]'
+    ck "extension: writing spec-reviewed ends phase-1 rewriting" '[ "$(jq -r .afterSpec <<<"$out")" = null ]'
+    ck "extension: starting the loop ends phase-1 rewriting" '[ "$(jq -r .afterLoop <<<"$out")" = null ]'
+fi
 # --- install guards --------------------------------------------------------
+
 mkdir -p "$T/noomp"
 for b in bash dirname readlink just jq git qodo; do ln -sf "$(PATH="$T/stubs:$SYSPATH" command -v "$b")" "$T/noomp/$b"; done
 out=$(PATH="$T/noomp" "$CLONE/install.sh" --prefix "$T/p2" --omp-agent-dir "$T/oa2" 2>&1); rc=$?
 ck "install: missing omp reported, nothing installed" '[ $rc -eq 1 ] && grep -q "MISSING: omp" <<<"$out" && [ ! -e "$T/p2/bin/ralph" ]'
+ck "install: required-prerequisite failure stays silent about optional ones" '! grep -q "MISSING (optional)" <<<"$out"'
 mkdir -p "$T/p3/bin"; echo foreign > "$T/p3/bin/ralph"
 out=$("$CLONE/install.sh" --prefix "$T/p3" --omp-agent-dir "$T/oa3" 2>&1); rc=$?
 ck "install: refuses to overwrite foreign ralph" '[ $rc -eq 1 ] && [ "$(cat "$T/p3/bin/ralph")" = foreign ]'
@@ -353,6 +1209,21 @@ ck "uninstall: standards skills removed" '[ $rc -eq 0 ] && [ ! -e "$T/oa4/skills
 mkdir -p "$T/badstandards"
 out=$("$CLONE/install.sh" --prefix "$T/p5" --omp-agent-dir "$T/oa5" --standards-dir "$T/badstandards" 2>&1); rc=$?
 ck "install: incomplete standards dir fails" '[ $rc -eq 1 ] && grep -q "does not contain go-coding-standards" <<<"$out"'
+mkdir -p "$T/nopy"
+for b in bash dirname readlink just jq git qodo mkdir ln rm; do ln -sf "$(PATH="$T/stubs:$SYSPATH" command -v "$b")" "$T/nopy/$b"; done
+ln -sf "$T/stubs/omp" "$T/nopy/omp"
+out=$(PATH="$T/nopy" "$CLONE/install.sh" --prefix "$T/p8" --omp-agent-dir "$T/oa8" 2>&1); rc=$?
+ck "install: missing python3 and gnome-terminal are optional" '[ $rc -eq 0 ] && grep -qF "MISSING (optional): python3 — needed for" <<<"$out" && grep -qF "https://www.python.org/downloads/" <<<"$out" && grep -qF "MISSING (optional): gnome-terminal — needed for" <<<"$out" && grep -qF "https://wiki.gnome.org/Apps/Terminal" <<<"$out" && ! grep -q "^MISSING: python3" <<<"$out" && ! grep -q "^MISSING: gnome-terminal" <<<"$out" && [ -L "$T/p8/bin/ralph-watch" ]'
+out=$(PATH="$T/nopy" "$CLONE/install.sh" --prefix "$T/p8" --omp-agent-dir "$T/oa8" 2>&1); rc=$?
+ck "install: rerun keeps the watch link and reports it" '[ $rc -eq 0 ] && grep -qF "Already installed: $T/p8/bin/ralph-watch" <<<"$out" && [ "$(readlink "$T/p8/bin/ralph-watch")" = "$CLONE/bin/ralph-watch" ]'
+mkdir -p "$T/p7/bin"; echo foreign > "$T/p7/bin/ralph-watch"
+out=$(PATH="$T/nopy" "$CLONE/install.sh" --prefix "$T/p7" --omp-agent-dir "$T/oa7" 2>&1); rc=$?
+ck "install: a foreign watch file is refused" '[ $rc -eq 1 ] && [ "$(cat "$T/p7/bin/ralph-watch")" = foreign ] && [ ! -L "$T/p7/bin/ralph-watch" ] && grep -qF "is not a symlink into $CLONE" <<<"$out"'
+out=$(PATH="$T/nopy" "$CLONE/install.sh" --prefix "$T/p8" --omp-agent-dir "$T/oa8" --uninstall 2>&1); rc=$?
+ck "uninstall: removes the ralph-watch link" '[ $rc -eq 0 ] && [ ! -e "$T/p8/bin/ralph-watch" ] && [ ! -L "$T/p8/bin/ralph-watch" ]'
+mkdir -p "$T/p9/bin"; echo foreign > "$T/p9/bin/ralph-watch"
+out=$(PATH="$T/nopy" "$CLONE/install.sh" --prefix "$T/p9" --omp-agent-dir "$T/oa9" --uninstall 2>&1); rc=$?
+ck "uninstall: a foreign watch file survives" '[ $rc -eq 1 ] && [ "$(cat "$T/p9/bin/ralph-watch")" = foreign ] && grep -qF "does not point into $CLONE" <<<"$out"'
 
 echo "=== $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

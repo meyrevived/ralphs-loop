@@ -5,7 +5,7 @@
 ralph_model() {
     case "$1" in
         brainstorm|plan-testing|revise|verify|qodo|receive-review|fix-plan)
-            printf '%s\n' "${RALPH_MODEL_DEFAULT:-enmaas-glm-5-3/rits/deepseek-ai/DeepSeek-V4.1-Flash-1017}" ;;
+            printf '%s\n' "${RALPH_MODEL_DEFAULT:-enmaas-glm-5-3/rits/thinkingmachines/Inkling-2-Small}" ;;
         plan)
             printf '%s\n' "${RALPH_MODEL_PLAN:-anthropic-enmaas/claude-opus-5}" ;;
         execute)

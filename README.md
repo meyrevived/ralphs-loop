@@ -6,17 +6,17 @@
 
 Nine phases. Every phase is a headless omp session with a pinned model; the shell state machine owns ordering, resume, locking, and the iteration limit.
 
-| #   | Phase          | Model                             | Output                                                        |
-| --- | -------------- | --------------------------------- | ------------------------------------------------------------- |
-| 1   | brainstorm     | DeepSeek V4.1 Flash (interactive) | `spec-reviewed.md` — goals, requirements, edge cases, tests   |
-| 2   | plan           | Claude Opus 5                     | `plan.md` — implementation tasks only                         |
-| 3   | plan-testing   | DeepSeek V4.1 Flash               | `plan-testing.md` — test tasks; the only source of test scope |
-| 4   | revise         | DeepSeek V4.1 Flash               | `plan-revised.md` — merged, executor-ready tasks              |
-| 5   | execute        | GLM-5-3                           | code + tests in the repo; Report fields in the plan           |
-| 6   | verify         | DeepSeek V4.1 Flash               | `iter-N/review.md` (per 3-task batch)                         |
-| 7   | qodo           | DeepSeek V4.1 Flash               | appends Qodo findings to `review.md`; skipped if unsupported  |
-| 8   | receive-review | DeepSeek V4.1 Flash               | verdicts + `**Loop decision:** STOP\|CONTINUE`                |
-| 9   | fix-plan       | DeepSeek V4.1 Flash               | `iter-N/fix-plan.md` (next iteration's execution plan)        |
+| #   | Phase          | Model                         | Output                                                        |
+| --- | -------------- | ----------------------------- | ------------------------------------------------------------- |
+| 1   | brainstorm     | Inkling 2 Small (interactive) | `spec-reviewed.md` — goals, requirements, edge cases, tests   |
+| 2   | plan           | Claude Opus 5                 | `plan.md` — implementation tasks only                         |
+| 3   | plan-testing   | Inkling 2 Small               | `plan-testing.md` — test tasks; the only source of test scope |
+| 4   | revise         | Inkling 2 Small               | `plan-revised.md` — merged, executor-ready tasks              |
+| 5   | execute        | GLM-5-3                       | code + tests in the repo; Report fields in the plan           |
+| 6   | verify         | Inkling 2 Small               | `iter-N/review.md` (per 3-task batch)                         |
+| 7   | qodo           | Inkling 2 Small               | appends Qodo findings to `review.md`; skipped if unsupported  |
+| 8   | receive-review | Inkling 2 Small               | verdicts + `**Loop decision:** STOP\|CONTINUE`                |
+| 9   | fix-plan       | Inkling 2 Small               | `iter-N/fix-plan.md` (next iteration's execution plan)        |
 
 ```
 brainstorm → plan → plan-testing → revise → ┌─ execute → verify → qodo → receive-review ─┐
@@ -59,7 +59,7 @@ Marketplace plugins under `~/.omp/plugins` load by default in every session, inc
 
 omp magic keywords are standalone lowercase prose words. They are turn-scoped, so a template gets one per file: placement inside the file does not narrow the effect, and a word inside backticks or a code block does not fire at all.
 
-- `ultrathink`: adds a hidden multi-step reasoning notice and, when thinking is `auto`, resolves the turn to the highest effort the model exposes (`max`, or the nearest level below it). Phases 2-4 and 6-9 run with `--thinking auto` so the keyword binds. Phase 1 runs with `auto` too, plus the `phase1-max-thinking` extension: `auto` re-resolves on every user turn, and a human answer carries no keyword, so the extension appends `ultrathink` to each phase-1 submission. Every turn then resolves to the model's ceiling while `auto` stays configured. `install.sh` links that extension into the agent directory, where omp discovers it in every session; it acts only on phase-1 prompts.
+- `ultrathink`: adds a hidden multi-step reasoning notice and, when thinking is `auto`, resolves the turn to the highest effort the model exposes (`max`, or the nearest level below it). Phases 2-4 and 6-9 run with `--thinking auto` so the keyword binds. Phase 1 runs with `auto` too, plus the `phase1-max-thinking` extension: `auto` re-resolves on every user turn, and a human answer carries no keyword, so the extension appends `ultrathink` to each phase-1 submission. Every turn then resolves to the model's ceiling while `auto` stays configured. `install.sh` links that extension into the agent directory, where omp discovers it in every session; it acts only on phase-1 prompts, never rewrites slash commands, and drops the phase-1 flag when `spec-reviewed.md` is written or `ralph ... --from plan` starts.
 - `workflowz`: adds the deterministic subagent contract, and omp injects its notice **only** when `eval` and `task` are enabled. `plan-testing` enables both: the repository audit fans out to one worker per implementation task and one per testing layer, and the parent remains the only writer of `plan-testing.md`.
 
 `execute` gets neither keyword. It dispatches one implementer subagent per task and never two at once, so `workflowz`'s parallel fan-out contract contradicts it. Extra reasoning budget works against literal compliance, and the subagent, not the parent, writes the code. Delegated work inherits the phase model but starts at the agent's own thinking level, so a worker is cheaper than its parent. `qodo` gets neither: the review must stay in the foreground turn of the session that started it, and a subagent would outlive the headless session that spawned it.
@@ -83,6 +83,8 @@ omp magic keywords are standalone lowercase prose words. They are turn-scoped, s
 - The target repo must have an `origin` remote; Qodo clones the base commit from it
 - The `infra-superpowers` plugin installed in omp (section 1.1); every phase requires the skills it names
 - Go repos: prompts tell the planner and executor to read the repo's `AGENTS.md` and existing standards. The Go/Ginkgo standards from the plugin are required and override repository style; see 1.1.
+- `python3` for `ralph watch` and the auto-opened dashboard window; the loop itself runs without it
+- GNOME Terminal is the supported window host for the auto-opened dashboard (see 4.1); `RALPH_WATCH=0` turns it off
 
 `install.sh` checks the binaries and prints install URLs for missing ones. It installs nothing else.
 
@@ -143,6 +145,72 @@ Recommended layout:
 
 The work dir always lands beside the repo.
 
+### 4.1 Visual tracking (`ralph watch`)
+
+`ralph watch <spec.md>` opens a read-only dashboard for one spec: a header, then one block per
+iteration, every phase colored by status, and the iteration's tasks listed under **Execute**.
+
+```bash
+ralph watch path/to/spec.md                  # live dashboard in this terminal
+ralph watch path/to/spec.md --once           # one frame to stdout, then exit
+ralph watch path/to/spec.md --once --no-color
+ralph watch path/to/spec.md --color          # force color when NO_COLOR is set
+ralph watch --state <spec-dir>/state.json    # skip spec resolution
+```
+
+**Automatic window.** `ralph prepare` — the first step of `/ralph` — opens one GNOME Terminal
+window running `ralph watch`, so the view is present during the interactive brainstorm; it shows a
+waiting frame until the loop writes `state.json`, then tracks live. `ralph <spec.md>` and
+`ralph <spec.md> --from plan` open it just before the phase loop when one is not already running.
+A rerun that only prints the final summary opens none. The pre-state window waits up to
+`RALPH_WATCH_PREPARE_WAIT_MS` (default 24h) for `state.json`.
+
+| `RALPH_WATCH` | Effect |
+|---|---|
+| unset or `auto` (default) | open a window when `DISPLAY` or `WAYLAND_DISPLAY` is set |
+| `1`, `yes`, `true` | always attempt a window, display or not |
+| `0`, `no`, `false` | never open a window |
+
+Auto-opened windows force color — the status encoding is functional — even when the launching
+shell sets `NO_COLOR`; `RALPH_WATCH_COLOR=0` opts out. A manually started `ralph watch` still
+respects `NO_COLOR`; `--color` overrides it.
+
+If GNOME Terminal is missing or the spawn fails, the loop prints one `WARNING:` line with the manual
+command and continues. Closing the window, killing it, or never opening it changes nothing about the
+loop's behavior, state, artifacts, or exit status.
+
+**Controls.** `q`, `Q`, or `Ctrl-C` quits. `Up`/`Down` scroll one line, `PageUp`/`PageDown` one page,
+and `Home`/`End` jump to the first/last line. On `q`, or when the run reaches `complete`/`halted`,
+the dashboard leaves the alternate screen, prints the full frame to the normal screen, and waits for
+Enter; the terminal's own scrollbar and scrollback then work. The running phase is visible when the
+window opens; resizing redraws.
+
+**Styles.** complete green, running bold white, pending grey, failed red with `(failed)`, skipped
+yellow with `(skipped)`. `--no-color` or a non-empty `NO_COLOR` disables color and weight;
+`--color` forces them back on, and `--no-color` wins if both are given. `--interval MS` changes
+the 250 ms poll.
+
+**Durations.** A phase line appends its duration when both ends are known: `Plan (13m02s)`,
+`Execute (3h35m)`, `Verify (45s)`. A running phase counts up each second. Phase 1 marked complete
+by `--from plan` has no start, so it shows no duration.
+
+**History.** Every iteration rollover appends the finished iteration's phases to `state.json`'s
+`history` array, so completed iterations stay on screen. Each phase entry records `started_at` when
+it starts and `finished_at` when it ends; history keeps the timestamps of finished iterations.
+Iteration 0 shows all nine phases; later iterations show the five loop phases. State files written
+before this feature have no `history`, so only their current iteration is shown.
+
+**Task status.** Tasks come from the iteration's execution plan — `plan-revised.md` for iteration 0,
+`iter-<N-1>/fix-plan.md` afterwards — parsed from `### Task <n>: <title>` headings. A task counts as
+complete once its `**Report:**` field is filled in; while Execute is running, the first unfilled task
+is the running one. `(plan not written yet)` and `(no tasks)` appear when the plan file is missing or
+contains no task headings.
+
+**Limitations.** A separate window, not a split pane: omp exposes no pane or layout API. GNOME
+Terminal on Linux only. One dashboard per spec — a second `ralph watch` for the same spec prints
+`ralph watch already running (pid <pid>)` and exits 0. The dashboard cannot start, stop, or steer the
+loop.
+
 ## 5. Spec format
 
 The spec must start with YAML frontmatter containing `repo:` and `test_cmd:`.
@@ -170,6 +238,7 @@ test_cmd: go test
 └── <spec-name>/
     ├── state.json
     ├── .lock/                  # present only while a run is active
+    ├── watch.pid               # present only while a dashboard is open
     ├── spec-reviewed.md  plan.md  plan-testing.md  plan-revised.md
     ├── iter-0/review.md  iter-0/fix-plan.md  iter-1/…
     ├── omp/                    # per-phase bash policy configs
@@ -177,6 +246,7 @@ test_cmd: go test
     └── archive/                # superseded review files
 ```
 
+- **Phase timestamps:** each `phases.<phase>` entry carries `status` plus `started_at`/`finished_at` (ISO-8601 UTC) when known; `ralph watch` renders durations from them.
 - **Resume:** rerun the same command. Completed phases are skipped; a failed or interrupted phase reruns. `--from plan` only takes effect while phase 1 is not yet complete.
 - **Git, first run:** requires a clean tree, creates and checks out `ralph/<spec-name>`, records the base commit.
 - **Git, resume:** requires that branch to be checked out. Uncommitted executor changes are expected.
@@ -201,7 +271,7 @@ Values accept `timeout(1)` durations (`30s`, `45m`, `2h`). A hit limit fails the
 **Model routing.** Override per run:
 
 ```bash
-RALPH_MODEL_DEFAULT='enmaas-glm-5-3/rits/deepseek-ai/DeepSeek-V4.1-Flash-1017' \
+RALPH_MODEL_DEFAULT='enmaas-glm-5-3/rits/thinkingmachines/Inkling-2-Small' \
 RALPH_MODEL_PLAN='anthropic-enmaas/claude-opus-5' \
 RALPH_MODEL_EXECUTE='enmaas-glm-5-3/rits/zai-org/glm-5-3' \
 ralph spec.md
@@ -220,7 +290,7 @@ A repository the account cannot access is **not** a failure: the phase records
 `{"supported": false, …}` in `iter-N/qodo-preflight.json`, appends a "Qodo review skipped"
 note to `review.md`, marks the phase `skipped`, and the loop continues to phase 8. Every other
 failed check (missing CLI, auth, lookup error, unpushed base) stops the phase with an actionable
-error and no review is attempted. The review session writes `iter-N/qodo-context.json` and appends findings to `review.md`; a Qodo failure writes `iter-N/qodo-error.txt` and fails the phase rather than pretending the review was clean.
+error and no review is attempted. The review session writes `iter-N/qodo-context.json` and appends findings to `review.md`; a Qodo failure writes `iter-N/qodo-error.txt` and fails the phase rather than pretending the review was clean. The phase always runs Qodo with `--deep --full`; there is no fast checkpoint.
 
 ## 9. Troubleshooting
 
@@ -247,6 +317,10 @@ error and no review is attempted. The review session writes `iter-N/qodo-context
 | `Phase <x> failed. Fix the cause, then rerun: ralph <spec>` | Read the agent output above it, fix, rerun. |
 | `Interrupted` (exit 130) | Rerun to resume. |
 | `Iteration limit reached` | Read the last `review.md`; finish by hand or adjust the spec and start a new spec name. |
+| `ralph watch already running (pid …)` | A dashboard already owns this spec. Close it, or delete `<spec-dir>/watch.pid` if the process is gone. |
+| `no state file at … after …s` | The loop has not written `state.json` yet. Start it with `ralph <spec.md>`, then reopen the dashboard. |
+| `python3 is not on PATH` | Install Python 3; `ralph watch` and the auto-opened window need it. The loop runs without it. |
+| `WARNING: gnome-terminal not found` or no window appears | Install GNOME Terminal, or run `ralph watch <spec.md>` in a second terminal. `RALPH_WATCH=0` suppresses the attempt. |
 
 ## Tests
 
