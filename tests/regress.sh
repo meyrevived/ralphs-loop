@@ -99,9 +99,22 @@ if [ "${STUB_SKIP_OUTPUT:-}" != "$phase" ]; then
         verify)
             write_out
             printf '# Code Review Comments\n\n### Finding 1: scope\n' >> "$out" ;;
+        fullreview)
+            write_out
+            # The rendered prompt lists "<skill><TAB><path>" for every persona; write what the
+            # subagents would. MISSING writes no file ("all" = none), BAD writes an invalid one.
+            while IFS=$'\t' read -r skill path; do
+                case " ${STUB_FULLREVIEW_MISSING:-} " in *" $skill "*|*" all "*) continue ;; esac
+                mkdir -p "$(dirname "$path")"
+                case " ${STUB_FULLREVIEW_BAD:-} " in
+                    *" $skill "*) printf 'half a review\n' > "$path" ;;
+                    *) printf -- '---\nskill: %s\n---\n## Verdict\nno findings\n\n## Findings\n\n## Coverage\nstub\n' "$skill" > "$path" ;;
+                esac
+            done < <(grep -P '^[a-z][a-z-]*\t/.*__r[0-9]+\.md$' <<<"$prompt")
+            [ -n "${STUB_FULLREVIEW_NO_SECTION:-}" ] || printf '## Phase 7: Full Review\n\n**Challenger:** completed\n\nNo findings.\n' >> "$out" ;;
         qodo)
             write_out
-            printf '## Phase 7: Qodo Review\n\nNo findings.\n' >> "$out" ;;
+            printf '## Phase 8: Qodo Review\n\nNo findings.\n' >> "$out" ;;
         receive-review)
             write_out
             printf '**Verdict:** needs-discussion (is X in scope?)\n' >> "$out"
@@ -158,6 +171,7 @@ export PATH="$T/stubs:$PREFIX/bin:$SYSPATH"
 export STUB_LOG="$T/calls.log"
 unset STUB_FAIL_PHASE STUB_SKIP_OUTPUT STUB_STOP_AT STUB_NO_DECISION STUB_SLEEP_PHASE
 unset STUB_NO_TASKS STUB_NO_MARKER STUB_QODO_AUTH_FAIL STUB_QODO_UNSUPPORTED STUB_PHASE_LOG
+unset STUB_FULLREVIEW_MISSING STUB_FULLREVIEW_BAD STUB_FULLREVIEW_NO_SECTION
 unset RALPH_PHASE_TIMEOUT RALPH_EXECUTE_TIMEOUT RALPH_MAX_COST_USD
 unset RALPH_MODEL_DEFAULT RALPH_MODEL_PLAN RALPH_MODEL_EXECUTE
 export RALPH_WATCH=0
@@ -207,7 +221,7 @@ mkstate() { # mkstate FILE ITERATION EXECUTE_STATUS RUN_STATUS
       current_phase: "execute", history: [],
       phases: {"brainstorm":{status:"complete"},"plan":{status:"complete"},
         "plan-testing":{status:"complete"},"revise":{status:"complete"},
-        "execute":{status:$ex},"verify":{status:"pending"},"qodo":{status:"pending"},
+        "execute":{status:$ex},"verify":{status:"pending"},"fullreview":{status:"pending"},"qodo":{status:"pending"},
         "receive-review":{status:"pending"},"fix-plan":{status:"pending"}}}' > "$1"
 }
 wonce() { out=$(COLUMNS="${COLUMNS:-100}" "$CLONE/bin/ralph-watch" --state "$WST" --once "$@" 2>&1 </dev/null); rc=$?; }
@@ -300,7 +314,7 @@ ck "--from plan: missing reviewed spec refused before branch" '[ $rc -eq 1 ] && 
 fresh
 mkdir -p "$S"; printf '# Reviewed\n\n## Goals\nG1. agreed with the user\n' > "$S/spec-reviewed.md"
 out=$(ralph "$SPEC" --from plan 2>&1 </dev/null); rc=$?
-ck "--from plan: starts at plan and keeps the reviewed spec" '[ $rc -eq 0 ] && [ "$(calls)" = "omp plan 0;omp plan-testing 0;omp revise 0;omp execute 0;omp verify 0;omp verify 0;omp qodo 0;omp receive-review 0;" ]'
+ck "--from plan: starts at plan and keeps the reviewed spec" '[ $rc -eq 0 ] && [ "$(calls)" = "omp plan 0;omp plan-testing 0;omp revise 0;omp execute 0;omp verify 0;omp verify 0;omp fullreview 0;omp qodo 0;omp receive-review 0;" ]'
 ck "--from plan: brainstorm marked complete, spec untouched" '[ "$(js ".phases.brainstorm.status")" = complete ] && grep -qx "G1. agreed with the user" "$S/spec-reviewed.md" && grep -q "Starting at phase 2" <<<"$out"'
 ck "--from plan: brainstorm has finished_at but no started_at" '[ -n "$(js ".phases.brainstorm.finished_at")" ] && [ "$(js ".phases.brainstorm.started_at")" = null ]'
 ck "state: completed phases carry ordered ISO timestamps" 'jq -e ".phases.plan.started_at and .phases.plan.finished_at and (.phases.plan.started_at <= .phases.plan.finished_at)" "$ST" >/dev/null'
@@ -315,8 +329,8 @@ base=$(git -C "$R" rev-parse HEAD)
 ralph_run
 default_model="enmaas-glm-5-3/rits/thinkingmachines/Inkling-2-Small"
 ck "happy: exit 0, complete at iteration 0" '[ $rc -eq 0 ] && [ "$(js .run_status)" = complete ] && [ "$(js .iteration)" = 0 ]'
-ck "happy: phase order includes plan-testing" '[ "$(calls)" = "omp brainstorm 0;omp plan 0;omp plan-testing 0;omp revise 0;omp execute 0;omp verify 0;omp verify 0;omp qodo 0;omp receive-review 0;" ]'
-ck "models: plan uses opus, execute uses glm, others use default" 'grep -qx "omp plan 0 anthropic-enmaas/claude-opus-5" "$STUB_LOG" && grep -qx "omp execute 0 enmaas-glm-5-3/rits/zai-org/glm-5-3" "$STUB_LOG" && [ "$(grep -c " $default_model$" "$STUB_LOG")" -eq 7 ]'
+ck "happy: phase order includes plan-testing" '[ "$(calls)" = "omp brainstorm 0;omp plan 0;omp plan-testing 0;omp revise 0;omp execute 0;omp verify 0;omp verify 0;omp fullreview 0;omp qodo 0;omp receive-review 0;" ]'
+ck "models: plan uses opus, execute uses glm, others use default" 'grep -qx "omp plan 0 anthropic-enmaas/claude-opus-5" "$STUB_LOG" && grep -qx "omp execute 0 enmaas-glm-5-3/rits/zai-org/glm-5-3" "$STUB_LOG" && [ "$(grep -c " $default_model$" "$STUB_LOG")" -eq 8 ]'
 ck "git: base recorded, branch checked out, nothing committed" '[ "$(js .base_commit)" = "$base" ] && [ "$(git -C "$R" branch --show-current)" = ralph/feat ] && [ "$(git -C "$R" rev-parse HEAD)" = "$base" ]'
 ck "artifacts: spec-reviewed, plan, plan-testing, revised, review" '[ -f "$S/spec-reviewed.md" ] && [ -f "$S/plan.md" ] && [ -f "$S/plan-testing.md" ] && [ -f "$S/plan-revised.md" ] && [ -f "$S/iter-0/review.md" ]'
 ck "state: plan-testing complete" '[ "$(js ".phases[\"plan-testing\"].status")" = complete ]'
@@ -336,12 +350,12 @@ ck "rerun of complete prints summary, no agent calls" '[ $rc -eq 0 ] && grep -q 
 # --- model overrides -------------------------------------------------------
 fresh; : > "$STUB_LOG"
 RALPH_MODEL_DEFAULT="x/default" RALPH_MODEL_PLAN="x/plan" RALPH_MODEL_EXECUTE="x/exec" ralph_run
-ck "models: environment overrides apply" 'grep -qx "omp plan 0 x/plan" "$STUB_LOG" && grep -qx "omp execute 0 x/exec" "$STUB_LOG" && [ "$(grep -c " x/default$" "$STUB_LOG")" -eq 7 ]'
+ck "models: environment overrides apply" 'grep -qx "omp plan 0 x/plan" "$STUB_LOG" && grep -qx "omp execute 0 x/exec" "$STUB_LOG" && [ "$(grep -c " x/default$" "$STUB_LOG")" -eq 8 ]'
 
 # --- qodo preflight --------------------------------------------------------
 fresh; STUB_QODO_UNSUPPORTED=1 ralph_run
 ck "qodo: unsupported repo skips the phase and continues" '[ $rc -eq 0 ] && grep -q "Qodo review skipped" <<<"$out" && ! grep -q "omp qodo" "$STUB_LOG" && [ "$(js ".phases.qodo.status")" = skipped ] && [ "$(js .run_status)" = complete ]'
-ck "qodo: skip records preflight and review note" 'jq -e ".supported == false and .repository == \"example/repo\"" "$S/iter-0/qodo-preflight.json" >/dev/null && grep -q "Phase 7: Qodo review skipped" "$S/iter-0/review.md"'
+ck "qodo: skip records preflight and review note" 'jq -e ".supported == false and .repository == \"example/repo\"" "$S/iter-0/qodo-preflight.json" >/dev/null && grep -q "Phase 8: Qodo review skipped" "$S/iter-0/review.md"'
 fresh; STUB_QODO_AUTH_FAIL=1 ralph_run
 ck "qodo: unauthenticated fails before the review session" '[ $rc -eq 1 ] && grep -q "not authenticated. Run .qodo login." <<<"$out" && ! grep -q "omp qodo" "$STUB_LOG"'
 fresh; git -C "$R" update-ref -d refs/remotes/origin/main; ralph_run
@@ -351,11 +365,120 @@ ck "qodo: scp-style origin parsed" 'jq -e ".repository == \"owner/repo\"" "$S/it
 fresh; git -C "$R" remote set-url origin "ssh://git@gitlab.com/group/sub/repo.git"; : > "$STUB_LOG"; ralph_run
 ck "qodo: ssh URL with subgroup parsed" 'jq -e ".repository == \"group/sub/repo\"" "$S/iter-0/qodo-preflight.json" >/dev/null'
 
+# --- full review (phase 7) -------------------------------------------------
+skills="challenger correctness cross-repo-contracts docs-currency intent-coherence risk-assessment security security-triage style-conventions user-experience"
+want_files() { local s; for s in $skills; do printf '%s__repo__feat__r%s.md\n' "$s" "$1"; done; }
+personas_ok() {
+    local f
+    [ "$(ls "$CLONE/fullreview/personas" | wc -l)" -eq 10 ] || return 1
+    for f in "$CLONE"/fullreview/personas/*.md; do
+        [ "$(sed -n 's/^name: //p' "$f" | head -n 1)" = "$(basename "$f" .md)" ] || return 1
+    done
+}
+# Blob hashes of skills/pr-review/sub-agents/*.md in fullsend-ai/agents at e09a6458. Re-sync: update both.
+personas_verbatim() {
+    local h f
+    while read -r h f; do
+        [ "$(git hash-object "$CLONE/fullreview/personas/$f.md")" = "$h" ] || { echo "modified: $f"; return 1; }
+    done <<'HASHES'
+d577e00e11f17f31721ada8cda43549969e8fe2d challenger
+c152ace62b92bcb03c24eba93e6c891abddb7560 correctness
+4c5d7ecb78aca41afc790eefb963b4e3bcb258cc cross-repo-contracts
+aa78a2cb6c0662d47e7fc7faab7a93e91528bc48 docs-currency
+a1650b2fe6baca2fb67d70d208773ecc80d7479e intent-coherence
+95dc86495ea2e7746b091f63b952bccac9b10012 risk-assessment
+6f69e92aed7fa17c7817906b6e83130e180482aa security-triage
+7612b24d9506b30a5ff68c1c66e30db42fd48171 security
+88ece2c4dad1758d34d58cca613ed3a3471f587b style-conventions
+782c2fcca7fada12e93b1588d498a48edce95ed3 user-experience
+HASHES
+}
+ck "fullreview: ten personas vendored, each named after its file" 'personas_ok'
+ck "fullreview: personas are verbatim copies of upstream" 'personas_verbatim'
+
+fresh; : > "$T/fr.log"; STUB_PHASE_LOG="$T/fr.log" ralph_run
+ck "fullreview: one review file per persona, named skill__repo__spec__round" '[ $rc -eq 0 ] && [ "$(ls "$S/fullreview" | sort)" = "$(want_files 1 | sort)" ]'
+ck "fullreview: allocation recorded for the iteration" '[ "$(wc -l < "$S/iter-0/fullreview-slots.tsv")" -eq 10 ] && [ "$(grep "^correctness" "$S/iter-0/fullreview-slots.tsv" | cut -f2)" = "$S/fullreview/correctness__repo__feat__r1.md" ]'
+ck "fullreview: session gets task and wait, the phase model, and its own policy" 'grep -qF "fullreview|$default_model|read,write,edit,bash,grep,glob,task,wait|$S/omp/fullreview.yml" "$T/fr.log"'
+ck "fullreview: policy allows read-only git, jq and test_cmd, nothing that mutates" 'jq -e "
+    [.bash.patterns[] | select(.approval == \"allow\") | .match] as \$a
+    | (\$a | index(\"git diff *\") != null) and (\$a | index(\"git -C * diff *\") != null)
+      and (\$a | index(\"jq *\") != null) and (\$a | index(\"go test *\") != null)
+      and (\$a | index(\"git *\") == null)
+      and ([\$a[] | select(test(\"checkout|stash|reset|clean|restore|commit|push\"))] | length == 0)
+      and (.bash.patterns | last | .match == \"*\" and .approval == \"deny\")" "$S/omp/fullreview.yml" >/dev/null'
+ck "fullreview: prompt lists every allocated path and the vendored personas" '! grep -qF "{{" "$S/rendered/7-fullreview.md" && [ "$(grep -c "__r1\.md" "$S/rendered/7-fullreview.md")" -ge 10 ] && grep -qF "$CLONE/fullreview/personas/" "$S/rendered/7-fullreview.md" && grep -q "append this exact line to .$S/iter-0/review.md.:" "$S/rendered/7-fullreview.md"'
+ck "fullreview: section appended to review.md, no gaps recorded" 'grep -qx "## Phase 7: Full Review" "$S/iter-0/review.md" && ! grep -q "Incomplete personas" "$S/iter-0/review.md" && grep -q "10/10 personas completed" <<<"$out"'
+ck "fullreview: receive-review is told to carry incomplete personas into its summary" 'grep -q "Incomplete full-review personas" "$S/rendered/9-receive-review.md"'
+
+fresh; STUB_STOP_AT=1 ralph_run
+ck "fullreview: rounds count across iterations, r1 then r2" '[ "$(ls "$S/fullreview" | sort)" = "$( { want_files 1; want_files 2; } | sort)" ] && grep -q "__r2\.md" "$S/iter-1/fullreview-slots.tsv" && ! grep -q "__r1\.md" "$S/iter-1/fullreview-slots.tsv"'
+
+fresh; STUB_FAIL_PHASE=fullreview ralph_run
+ck "fullreview: failed session fails the phase and stops before qodo" '[ $rc -eq 1 ] && [ "$(js ".phases.fullreview.status")" = failed ] && ! grep -q "omp qodo" "$STUB_LOG"'
+ralph_run
+ck "fullreview: rerun takes the next round and leaves one set of findings" '[ $rc -eq 0 ] && [ "$(ls "$S/fullreview" | sort)" = "$( { want_files 1; want_files 2; } | sort)" ] && [ "$(grep -c "^## Phase 7: Full Review" "$S/iter-0/review.md")" -eq 1 ]'
+
+fresh; STUB_FULLREVIEW_MISSING="security docs-currency" ralph_run
+ck "fullreview: missing personas are recorded as incomplete and the loop continues" '[ $rc -eq 0 ] && [ "$(js .run_status)" = complete ] && [ "$(js ".phases.fullreview.status")" = complete ] && grep -q "^### Incomplete personas" "$S/iter-0/review.md" && grep -q "^- .security.: no review file written" "$S/iter-0/review.md" && grep -q "^- .docs-currency.: no review file written" "$S/iter-0/review.md" && [ "$(grep -c "^- .*: no review file written" "$S/iter-0/review.md")" -eq 2 ] && grep -q "8/10 personas completed" <<<"$out" && grep -q "omp qodo" "$STUB_LOG"'
+fresh; STUB_FULLREVIEW_BAD=correctness ralph_run
+ck "fullreview: a file without a Verdict does not count as a review" '[ $rc -eq 0 ] && grep -q "^- .correctness.: review file has no .## Verdict. section" "$S/iter-0/review.md" && grep -q "9/10 personas completed" <<<"$out"'
+fresh; STUB_FULLREVIEW_MISSING=all ralph_run
+ck "fullreview: no usable review at all fails the phase and stops the loop" '[ $rc -eq 1 ] && [ "$(js ".phases.fullreview.status")" = failed ] && grep -q "none of the 10 personas produced a usable review" <<<"$out" && ! grep -q "omp qodo" "$STUB_LOG" && [ "$(grep -c "^- .*: no review file written" "$S/iter-0/review.md")" -eq 10 ] && [ "$(js .run_status)" = active ]'
+ralph_run
+ck "fullreview: rerun after a total failure replaces the gap record" '[ $rc -eq 0 ] && [ "$(grep -c "^### Incomplete personas" "$S/iter-0/review.md")" -eq 0 ] && [ "$(grep -c "^## Phase 7: Full Review" "$S/iter-0/review.md")" -eq 1 ]'
+fresh; STUB_FULLREVIEW_NO_SECTION=1 ralph_run
+ck "fullreview: review files without the review section fail the phase" '[ $rc -eq 1 ] && grep -q "has no .## Phase 7: Full Review. section" <<<"$out" && [ "$(js ".phases.fullreview.status")" = failed ]'
+fresh; STUB_FAIL_PHASE=verify ralph_run
+jq 'del(.phases.fullreview)' "$ST" > "$ST.x" && mv "$ST.x" "$ST"
+ralph_run
+ck "fullreview: a state file from before the phase resumes and runs it" '[ $rc -eq 0 ] && [ "$(js ".phases.fullreview.status")" = complete ] && [ "$(js .run_status)" = complete ]'
+
+out=$(bash -c 'source "$1/lib/agent.sh"; source "$1/lib/fullreview.sh"; ralph_fullreview_token "$2"' _ "$CLONE" 'my_feat v2'); rc=$?
+ck "fullreview: file-name token maps unsafe characters to hyphens" '[ $rc -eq 0 ] && [ "$out" = "my-feat-v2" ]'
+out=$(bash -c 'source "$1/lib/agent.sh"; source "$1/lib/fullreview.sh"; ralph_fullreview_token "$2"' _ "$CLONE" '.hidden/x'); rc=$?
+ck "fullreview: file-name token starts alphanumeric" '[ $rc -eq 0 ] && [ "$out" = "hidden-x" ]'
+cat > "$T/drop.md" <<'DROPEOF'
+# Code Review Comments — Iteration 0
+
+## Phase 6: Task Report Verification (m)
+
+### Finding 1: keep me
+
+## Phase 7: Full Review (m)
+
+### Finding 1: stale finding
+
+### Incomplete personas
+
+- x
+
+<!-- ralph:done aaa -->
+## Phase 8: Qodo Review
+
+No findings.
+DROPEOF
+bash -c 'source "$1/lib/agent.sh"; source "$1/lib/fullreview.sh"; ralph_fullreview_drop_section "$2"' _ "$CLONE" "$T/drop.md"
+ck "fullreview: dropping a section leaves its neighbours intact" '! grep -q "Phase 7\|stale finding\|Incomplete" "$T/drop.md" && grep -q "Phase 6" "$T/drop.md" && grep -q "keep me" "$T/drop.md" && grep -q "Phase 8: Qodo Review" "$T/drop.md"'
+
+SL="$T/slots/out"; rm -rf "$T/slots"
+out=$(FULLREVIEW_TMP="$SL" bash "$CLONE/fullreview/slots.sh" repo feat); rc=$?
+ck "slots: ten personas, all round 1, absolute paths in the review dir" '[ $rc -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 10 ] && [ "$(grep -c "__r1\.md$" <<<"$out")" -eq 10 ] && [ "$(grep "^correctness" <<<"$out" | cut -f2)" = "$SL/correctness__repo__feat__r1.md" ]'
+touch "$SL/correctness__repo__feat__r1.md" "$SL/correctness__repo__feat__r9.md" "$SL/correctness__repo__feat__r10.md" "$SL/security-triage__repo__feat__r4.md"
+out=$(FULLREVIEW_TMP="$SL" bash "$CLONE/fullreview/slots.sh" repo feat); rc=$?
+ck "slots: next round is numeric max plus one, per skill, security not confused with security-triage" '[ "$(grep "^correctness" <<<"$out" | grep -o "__r[0-9]*\.md")" = "__r11.md" ] && [ "$(grep "^security-triage" <<<"$out" | grep -o "__r[0-9]*\.md")" = "__r5.md" ] && [ "$(grep "^security	" <<<"$out" | grep -o "__r[0-9]*\.md")" = "__r1.md" ]'
+out=$(FULLREVIEW_TMP="$SL" bash "$CLONE/fullreview/slots.sh" other feat); out2=$(FULLREVIEW_TMP="$SL" bash "$CLONE/fullreview/slots.sh" repo other)
+ck "slots: another repo or spec starts again at round 1" '[ "$(grep -c "__r1\.md$" <<<"$out")" -eq 10 ] && [ "$(grep -c "__r1\.md$" <<<"$out2")" -eq 10 ]'
+out=$(FULLREVIEW_TMP="$SL" bash "$CLONE/fullreview/slots.sh" a__b feat 2>&1); rc=$?
+out2=$(FULLREVIEW_TMP="$SL" bash "$CLONE/fullreview/slots.sh" repo -x 2>&1); rc2=$?
+out3=$(env -u FULLREVIEW_TMP bash "$CLONE/fullreview/slots.sh" repo feat 2>&1); rc3=$?
+ck "slots: a name containing the field separator, a leading hyphen, or no directory is refused" '[ $rc -eq 2 ] && [ $rc2 -eq 2 ] && [ $rc3 -ne 0 ] && grep -q "FULLREVIEW_TMP" <<<"$out3"'
+
 # --- loop ------------------------------------------------------------------
 fresh; STUB_STOP_AT=1 ralph_run
 ck "CONTINUE then STOP: iteration 1, complete" '[ $rc -eq 0 ] && [ "$(js .iteration)" = 1 ] && [ "$(js .run_status)" = complete ]'
 ck "history: iteration 0 recorded before rollover" '[ "$(jq -r ".history | length" "$ST")" = 1 ] && [ "$(jq -r ".history[0].iteration" "$ST")" = 0 ]'
-ck "history: finished phases preserved for the dashboard" '[ "$(jq -r ".history[0].phases.execute.status" "$ST")" = complete ] && [ "$(jq -r ".history[0].phases.brainstorm.status" "$ST")" = complete ] && [ "$(jq -r ".history[0].phases | length" "$ST")" = 9 ]'
+ck "history: finished phases preserved for the dashboard" '[ "$(jq -r ".history[0].phases.execute.status" "$ST")" = complete ] && [ "$(jq -r ".history[0].phases.brainstorm.status" "$ST")" = complete ] && [ "$(jq -r ".history[0].phases | length" "$ST")" = 10 ]'
 ck "history: timestamps preserved for finished iterations" 'jq -e ".history[0].phases.execute.started_at and .history[0].phases.execute.finished_at and .history[0].phases[\"fix-plan\"].started_at and .history[0].phases[\"fix-plan\"].finished_at" "$ST" >/dev/null'
 ck "history: reset phases drop timestamps" 'jq -e "(.phases[\"fix-plan\"] | has(\"started_at\") or has(\"finished_at\")) | not" "$ST" >/dev/null'
 ck "history: recorded_at is ISO-8601 UTC" '[ "$(jq -r ".history[0].recorded_at" "$ST" | grep -cE "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")" -eq 1 ]'
@@ -495,6 +618,7 @@ Iteration 0
     Task 2: beta
     Task 3: gamma
   Verify
+  Full review
   Qodo
   Receive review
   Fix plan
@@ -503,7 +627,7 @@ WEOF
 
 LINES=3 wonce --no-color
 ck "watch frame: iteration 0 renders the exact frame" '[ $rc -eq 0 ] && [ "$out" = "$want100" ]'
-ck "watch frame: iteration 0 lists all nine phases in order" '[ "$(grep "^  [A-Z]" <<<"$out" | sed "s/^  //" | paste -sd, -)" = "Brainstorm,Plan,Plan testing,Revise,Execute,Verify,Qodo,Receive review,Fix plan" ]'
+ck "watch frame: iteration 0 lists all ten phases in order" '[ "$(grep "^  [A-Z]" <<<"$out" | sed "s/^  //" | paste -sd, -)" = "Brainstorm,Plan,Plan testing,Revise,Execute,Verify,Full review,Qodo,Receive review,Fix plan" ]'
 ck "watch frame: tasks listed by number and title in order" '[ "$(grep "^    Task " <<<"$out" | sed "s/^    //" | paste -sd, -)" = "Task 1: alpha,Task 2: beta,Task 3: gamma" ]'
 
 cp "$WST" "$W/before"
@@ -522,7 +646,7 @@ wdash; mkstate "$WST" 1 running active
 mkdir -p "$W/iter-0"
 printf '### Task 1: fix\n**Report:** done\n' > "$W/iter-0/fix-plan.md"
 wonce --no-color
-ck "watch frame: iteration 1 lists the five loop phases in order" '[ "$(grep "^  [A-Z]" <<<"$out" | sed "s/^  //" | paste -sd, -)" = "Execute,Verify,Qodo,Receive review,Fix plan" ] && grep -qx "Iteration 1" <<<"$out"'
+ck "watch frame: iteration 1 lists the six loop phases in order" '[ "$(grep "^  [A-Z]" <<<"$out" | sed "s/^  //" | paste -sd, -)" = "Execute,Verify,Full review,Qodo,Receive review,Fix plan" ] && grep -qx "Iteration 1" <<<"$out"'
 
 wdash; mkdir -p "$W/iter-0"
 jq -n '{spec_path: "/specs/feat.md", branch: "ralph/feat", base_commit: "0123456789abcdef",
@@ -531,10 +655,10 @@ jq -n '{spec_path: "/specs/feat.md", branch: "ralph/feat", base_commit: "0123456
     phases: {"brainstorm":{"status":"complete"},"plan":{"status":"complete"},
       "plan-testing":{"status":"complete"},"revise":{"status":"complete"},
       "execute":{"status":"complete"},"verify":{"status":"complete"},
-      "qodo":{"status":"complete"},"receive-review":{"status":"complete"},
+      "fullreview":{"status":"complete"},"qodo":{"status":"complete"},"receive-review":{"status":"complete"},
       "fix-plan":{"status":"complete"}}}],
   phases: {"execute":{status:"complete"},"verify":{status:"pending"},
-    "qodo":{status:"pending"},"receive-review":{status:"pending"},
+    "fullreview":{status:"pending"},"qodo":{status:"pending"},"receive-review":{status:"pending"},
     "fix-plan":{status:"pending"}}}' > "$WST"
 printf '### Task 1: alpha\n**Report:** done\n' > "$W/plan-revised.md"
 printf '### Task 1: first fix\n**Report:** done\n' > "$W/iter-0/fix-plan.md"
@@ -549,6 +673,7 @@ Iteration 0
   Execute
     Task 1: alpha
   Verify
+  Full review
   Qodo
   Receive review
   Fix plan
@@ -557,13 +682,14 @@ Iteration 1
   Execute
     Task 1: first fix
   Verify
+  Full review
   Qodo
   Receive review
   Fix plan
 WEOF
 )
 wonce --no-color
-ck "watch frame: history block then current block, nine then five" '[ "$out" = "$want_hist" ]'
+ck "watch frame: history block then current block, ten then six" '[ "$out" = "$want_hist" ]'
 
 wdash; printf '{}\n' > "$WST"
 want_empty=$(cat <<'WEOF'
@@ -577,6 +703,7 @@ Iteration 0
   Execute
     (plan not written yet)
   Verify
+  Full review
   Qodo
   Receive review
   Fix plan
@@ -723,7 +850,7 @@ wdash
 printf '### Task 1: hist-done\n**Report:** done\n\n### Task 2: hist-open\n**Report:** (to be filled later)\n' > "$W/plan-revised.md"
 mkdir -p "$W/iter-0"
 printf '### Task 1: cur-done\n**Report:** done\n' > "$W/iter-0/fix-plan.md"
-printf '%s' '{"iteration":1,"history":[{"iteration":0,"phases":{"brainstorm":{"status":"complete"},"plan":{"status":"complete"},"plan-testing":{"status":"complete"},"revise":{"status":"complete"},"execute":{"status":"running"},"verify":{"status":"complete"},"qodo":{"status":"complete"},"receive-review":{"status":"complete"},"fix-plan":{"status":"complete"}}}],"phases":{"execute":{"status":"complete"},"verify":{"status":"pending"},"qodo":{"status":"pending"},"receive-review":{"status":"pending"},"fix-plan":{"status":"pending"}}}' > "$WST"
+printf '%s' '{"iteration":1,"history":[{"iteration":0,"phases":{"brainstorm":{"status":"complete"},"plan":{"status":"complete"},"plan-testing":{"status":"complete"},"revise":{"status":"complete"},"execute":{"status":"running"},"verify":{"status":"complete"},"fullreview":{"status":"complete"},"qodo":{"status":"complete"},"receive-review":{"status":"complete"},"fix-plan":{"status":"complete"}}}],"phases":{"execute":{"status":"complete"},"verify":{"status":"pending"},"fullreview":{"status":"pending"},"qodo":{"status":"pending"},"receive-review":{"status":"pending"},"fix-plan":{"status":"pending"}}}' > "$WST"
 wonce
 ck "watch tasks: history block never marks a task running" '[ "$(grep -cF "$ESC[1;97m  Execute$ESC[0m" <<<"$out")" -eq 1 ] && grep -qxF "$ESC[38;5;244m    Task 2: hist-open$ESC[0m" <<<"$out" && grep -qxF "$ESC[32m    Task 1: cur-done$ESC[0m" <<<"$out" && [ "$(grep -cF "$ESC[1;97m" <<<"$out")" -eq 1 ]'
 
@@ -765,6 +892,7 @@ Iter…
     …
     …
   Ve…
+  Fu…
   Qo…
   Re…
   Fi…
@@ -802,7 +930,7 @@ wdash
 cpu=$( { TIMEFORMAT=%U; time COLUMNS=100 RALPH_WATCH_WAIT_MS=1000 "$CLONE/bin/ralph-watch" --state "$WST" --interval 0 >/dev/null 2>&1 </dev/null; } 2>&1 ); rc=$?
 ck "watch cli: --interval below the floor is clamped" '[ $rc -eq 1 ] && awk -v c="$cpu" "BEGIN{exit !(c+0 < 0.5)}"'
 mkdir -p "$T/big"
-jq -n '{spec_path:"/specs/feat.md",branch:"ralph/feat",base_commit:"0123456789abcdef",run_status:"running",iteration:1,current_phase:"execute",phases:{"execute":{"status":"running"}},history:[range(0;2000)|{iteration:1,recorded_at:"2026-01-01T00:00:00Z",phases:{"execute":{"status":"complete"},"verify":{"status":"complete"},"qodo":{"status":"complete"},"receive-review":{"status":"complete"},"fix-plan":{"status":"complete"}}}]}' > "$T/big/state.json"
+jq -n '{spec_path:"/specs/feat.md",branch:"ralph/feat",base_commit:"0123456789abcdef",run_status:"running",iteration:1,current_phase:"execute",phases:{"execute":{"status":"running"}},history:[range(0;2000)|{iteration:1,recorded_at:"2026-01-01T00:00:00Z",phases:{"execute":{"status":"complete"},"verify":{"status":"complete"},"fullreview":{"status":"complete"},"qodo":{"status":"complete"},"receive-review":{"status":"complete"},"fix-plan":{"status":"complete"}}}]}' > "$T/big/state.json"
 "$CLONE/bin/ralph-watch" --state "$T/big/state.json" --once 2>/dev/null | head -n 1 > "$T/big/first"; rc=${PIPESTATUS[0]}
 ck "watch cli: a closed stdout pipe exits 0" '[ $rc -eq 0 ] && grep -qx "Ralph: feat.md  branch: ralph/feat  base: 0123456  status: running  iteration: 1" "$T/big/first" '
 wdash; mkstate "$WST" 0 running active

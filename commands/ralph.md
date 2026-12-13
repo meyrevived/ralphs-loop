@@ -1,5 +1,5 @@
 ---
-description: Run Ralph's Loop (interactive brainstorm → plan → test plan → execute → Qodo review) for a spec
+description: Run Ralph's Loop (interactive brainstorm → plan → test plan → execute → full review → Qodo review) for a spec
 argument-hint: "<spec.md>"
 ---
 Run Ralph's Loop for the spec supplied by the user.
@@ -28,7 +28,7 @@ ralph prepare <spec-path>
 4. Write the reviewed spec to the `reviewed_spec=` path, in the format the prompt requires. Do not modify the original spec. Do not write code. Do not write the implementation plan.
 5. Report the goals, non-goals, and open questions, then ask whether to proceed. Do not start the loop until the user approves.
 
-### Phases 2–9 — the loop
+### Phases 2–10 — the loop
 
 6. Call the **bash** tool with `timeout: 0` (this disables the tool deadline; the loop can run for hours). Use the session's current directory as `cwd`. Run:
 

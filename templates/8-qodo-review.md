@@ -1,4 +1,4 @@
-# Ralph's Loop — Phase 7: Qodo Code Review
+# Ralph's Loop — Phase 8: Qodo Code Review
 
 **Repository:** {{REPO_DIR}}
 **Branch:** {{BRANCH}}
@@ -44,9 +44,11 @@ Run a Qodo review on every change since `{{BASE_COMMIT}}` and append the finding
 3. Run Qodo on the exact base commit in synchronous mode, capturing its JSON to a file:
 
    ```bash
-   {{QODO_CAPTURE}} {{SPEC_DIR}}/iter-{{ITERATION}}/qodo-review.json --base {{BASE_COMMIT}} --context-file {{QODO_CONTEXT}} --json --full
+   {{QODO_CAPTURE}} {{SPEC_DIR}}/iter-{{ITERATION}}/qodo-review.json --base {{BASE_COMMIT}} --context-file {{QODO_CONTEXT}} --json --deep --full
    ```
 
+   - `--deep` is mandatory. Never pass `--fast`; this phase requires a thorough review. `--full`
+     controls scope, not depth.
    - The wrapper redirects Qodo's stdout to `{{SPEC_DIR}}/iter-{{ITERATION}}/qodo-review.json`; do not add shell redirection, `tee`, pipes, or `rtk`.
    - Do **not** pass `--async`. Do not run `qodo review status`, and do not use `sleep` to wait.
    - Run it as one foreground bash call with `timeout: 0`. This phase's config disables bash auto-backgrounding; if the tool still returns a background job id, call the `wait` tool for that job immediately in this same turn.
@@ -66,7 +68,7 @@ Read these before step 1. They are required for this phase, not optional.
 ## Output format (append to {{REVIEW}})
 
 ```markdown
-## Phase 7: Qodo Review ({{MODEL}})
+## Phase 8: Qodo Review ({{MODEL}})
 
 **Repository:** <owner/repo>
 **Base commit:** <sha>
@@ -92,7 +94,7 @@ If Qodo produces zero findings: append the section header and metadata with "No 
 
 In every failure case:
 1. Write the exact error (message, code, operation id if any) to `{{QODO_ERROR}}`.
-2. Append a `## Phase 7: Qodo Review` section to `{{REVIEW}}` with `**Qodo failed:** <exact error>` and no invented findings.
+2. Append a `## Phase 8: Qodo Review` section to `{{REVIEW}}` with `**Qodo failed:** <exact error>` and no invented findings.
 3. Append the completion marker to `{{REVIEW}}` as your final action, so the shell can report the Qodo error instead of an unfinished-phase error.
 4. Stop. The shell marks the phase failed and the user reruns after fixing the cause.
 

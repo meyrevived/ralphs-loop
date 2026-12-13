@@ -1,4 +1,4 @@
-# Ralph's Loop — Phase 8: Validate Review Findings
+# Ralph's Loop — Phase 9: Validate Review Findings
 
 **Repository:** {{REPO_DIR}}
 **Reviewed spec:** {{REVIEWED_SPEC}}
@@ -17,7 +17,8 @@ Use ultrathink to test each finding against the code and the spec before you cla
 2. Read `{{REVIEWED_SPEC}}` and `{{EXEC_PLAN}}`.
 3. Read `{{PLAN_TESTING}}` so you can tell planned tests from invented ones.
 4. Run the **Spec fidelity and scope check** below.
-5. Classify each finding (Phase 6 and Phase 7) using the decision procedure, in order.
+5. Classify each finding (Phases 6, 7 and 8) using the decision procedure, in order. A Phase 7 (full review) finding names the persona that raised it and the challenger's ruling. Treat both as evidence, not as a verdict: run the decision procedure on the code and the spec as you would for any other finding.
+6. If the Phase 7 section has an `### Incomplete personas` list, those personas wrote no usable review. Their absence of findings is not a clean result: carry their names into the validation summary.
 
 ## Spec fidelity and scope check (mandatory)
 
@@ -66,12 +67,13 @@ Add a **Verdict** line to each finding:
 Then add the summary:
 
 ```markdown
-## Phase 8: Validation Summary
-- Valid findings: N (to be fixed in Phase 9)
+## Phase 9: Validation Summary
+- Valid findings: N (to be fixed in Phase 10)
 - Invalid findings: N (dismissed)
 - Needs discussion: N (flagged for human)
 - Spec goals met: N/M
 - Scope-creep findings: N
+- Incomplete full-review personas: <names, or none>
 - **Loop decision:** CONTINUE | STOP
 ```
 

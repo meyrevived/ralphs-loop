@@ -19,12 +19,12 @@ import termios
 import time
 import tty
 
-PHASE_ORDER = ("brainstorm", "plan", "plan-testing", "revise", "execute", "verify",
+PHASE_ORDER = ("brainstorm", "plan", "plan-testing", "revise", "execute", "verify", "fullreview",
                "qodo", "receive-review", "fix-plan")
-LOOP_PHASES = ("execute", "verify", "qodo", "receive-review", "fix-plan")
+LOOP_PHASES = ("execute", "verify", "fullreview", "qodo", "receive-review", "fix-plan")
 PHASE_LABELS = {"brainstorm": "Brainstorm", "plan": "Plan", "plan-testing": "Plan testing",
                 "revise": "Revise", "execute": "Execute", "verify": "Verify",
-                "qodo": "Qodo",
+                "fullreview": "Full review", "qodo": "Qodo",
                 "receive-review": "Receive review", "fix-plan": "Fix plan"}
 STYLES = {"complete": "\x1b[32m", "running": "\x1b[1;97m", "pending": "\x1b[38;5;244m",
           "failed": "\x1b[31m", "skipped": "\x1b[33m"}

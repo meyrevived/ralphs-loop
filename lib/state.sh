@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # state.json access. Requires RALPH_STATE_FILE.
 
-PHASE_ORDER=("brainstorm" "plan" "plan-testing" "revise" "execute" "verify" "qodo" "receive-review" "fix-plan")
-LOOP_PHASES=("execute" "verify" "qodo" "receive-review" "fix-plan")
+PHASE_ORDER=("brainstorm" "plan" "plan-testing" "revise" "execute" "verify" "fullreview" "qodo" "receive-review" "fix-plan")
+LOOP_PHASES=("execute" "verify" "fullreview" "qodo" "receive-review" "fix-plan")
 
 # Initialize a fresh state.json for a new run. Takes spec path, repo dir, work dir,
 # spec dir, branch name, and base commit. Writes the full initial state, including
@@ -28,6 +28,7 @@ ralph_init_state() {
         "revise": {status: "pending"},
         "execute": {status: "pending"},
         "verify": {status: "pending"},
+        "fullreview": {status: "pending"},
         "qodo": {status: "pending"},
         "receive-review": {status: "pending"},
         "fix-plan": {status: "pending"}
@@ -133,6 +134,8 @@ ralph_path() {
             fi ;;
         review)        echo "$sdir/iter-$iter/review.md" ;;
         fix_plan)      echo "$sdir/iter-$iter/fix-plan.md" ;;
+        fullreview_dir)   echo "$sdir/fullreview" ;;
+        fullreview_slots) echo "$sdir/iter-$iter/fullreview-slots.tsv" ;;
         qodo_preflight) echo "$sdir/iter-$iter/qodo-preflight.json" ;;
         qodo_context)  echo "$sdir/iter-$iter/qodo-context.json" ;;
         qodo_error)    echo "$sdir/iter-$iter/qodo-error.txt" ;;
