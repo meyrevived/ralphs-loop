@@ -312,7 +312,7 @@ revise:
     rendered=$(ralph_render 4-revise-for-executor)
     echo "=== Phase 4: revise for executor ($(ralph_model revise)) ==="
     RALPH_THINKING=auto ralph_omp "$rendered" "$(ralph_path revised_plan)" "$(ralph_model revise)" \
-        "read,write,edit,grep,glob"
+        "read,write,edit,bash,grep,glob"
 
 # Phase 5: Execute the plan (defaults to RALPH_EXECUTE_TIMEOUT=4h; completion marker disabled)
 [private]
