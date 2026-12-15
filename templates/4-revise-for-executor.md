@@ -5,6 +5,9 @@
 **Implementation plan:** {{PLAN}}
 **Test plan:** {{PLAN_TESTING}}
 **Output:** {{REVISED_PLAN}}
+**Implementation portion:** {{SPEC_DIR}}/plan-implementation.revised.md
+**Test portion:** {{SPEC_DIR}}/plan-testing.revised.md
+**Scratch file:** {{SPEC_DIR}}/plan-revised.skeleton.md
 **Phase model:** {{MODEL}}
 **Required skills:** `skill://writing-plans`; plus `skill://go-coding-standards` for Go tasks and `skill://ginkgo-testing-standards` for Ginkgo test tasks. Read the applicable skills before step 1. This phase does not run without them; if one is unavailable, stop and report that instead of improvising.
 
@@ -14,14 +17,16 @@ Use ultrathink before the fidelity check and the literalization pass: the failur
 
 1. Read `{{REVIEWED_SPEC}}`, `{{PLAN}}`, and `{{PLAN_TESTING}}` completely.
 2. Run the **Spec fidelity check** below before editing anything.
-3. Merge the two plans into `{{REVISED_PLAN}}`:
-   - Copy the implementation tasks from `{{PLAN}}`.
-   - Copy the test tasks from `{{PLAN_TESTING}}`.
-   - Renumber all tasks contiguously as `### Task 1`, `### Task 2`, ... in execution order.
-   - An implementation task must appear before the test tasks that cover it. E2E tests go last.
-   - Keep each test task's `**Covers:**` field pointing at the revised implementation task number.
-   - Preserve each test task's `**Change:**` and `**Extends:**` fields. An extension task must name the existing test file and the existing cases it preserves.
-   - Add a task index at the top:
+3. Assemble `{{REVISED_PLAN}}` incrementally. Do NOT try to emit the whole file in one response or one tool call — write it in small pieces:
+   - Step 3a. Write the skeleton of `{{REVISED_PLAN}}` (title, `## Task index`, `## Spec fidelity`, `## Execution order`) to the scratch file `{{SPEC_DIR}}/plan-revised.skeleton.md` first. Leave the task-index and execution-order rows empty at this point.
+   - Step 3b. Produce the implementation portion as a separate file, `{{SPEC_DIR}}/plan-implementation.revised.md`, by transforming `{{PLAN}}` task by task (copy, split, rewrite per the Executor-readiness transformations). Do not modify `{{PLAN}}`. Append or rewrite one task at a time; keep each tool call small.
+   - Step 3c. Append the implementation portion into the skeleton with `bash`, e.g. `cat {{SPEC_DIR}}/plan-implementation.revised.md >> {{SPEC_DIR}}/plan-revised.skeleton.md`.
+   - Step 3d. Produce the test portion as `{{SPEC_DIR}}/plan-testing.revised.md` from `{{PLAN_TESTING}}` task by task. Do not modify `{{PLAN_TESTING}}`.
+   - Step 3e. Append the test portion with `bash`: `cat {{SPEC_DIR}}/plan-testing.revised.md >> {{SPEC_DIR}}/plan-revised.skeleton.md`.
+   - Step 3f. Run the fidelity/numbering pass: renumber all tasks contiguously as `### Task 1`, `### Task 2`, ... in execution order; one implementation task before the test tasks that cover it; E2E tests last; every test task `**Covers:**` points at the revised implementation task number; preserve each test task's `**Change:**` and `**Extends:**` fields; an extension task must name the existing test file and the existing cases it preserves; fill the `## Task index` and `## Execution order` rows. Do this with `bash` tools (`grep`, `sed`, `awk`) plus targeted edits — not by re-emitting the whole file.
+   - Step 3g. Move the assembled file to the final output: `mv {{SPEC_DIR}}/plan-revised.skeleton.md {{REVISED_PLAN}}`.
+   - Step 3h. Verify with `bash`: `grep -c '^### Task ' {{REVISED_PLAN}}` equals the row count of `## Task index`; `grep -n '^## ' {{REVISED_PLAN}}` shows the required sections (`Task index`, `Spec fidelity`, `Execution order`, `Tasks`, `Removed as out of scope`, `Test plan gaps`, `Needs discussion`). Do not write the completion marker yourself during assembly; append it only as your very last action, as instructed at the end of this prompt.
+4. Do not modify `{{PLAN}}` or `{{PLAN_TESTING}}`. The intermediate files `plan-implementation.revised.md` and `plan-testing.revised.md` may be left in place; they are inputs to the assembly, not deliverables.
 
 ```markdown
 | Task | Type | Covers | Spec goals |
@@ -36,7 +41,7 @@ Use ultrathink before the fidelity check and the literalization pass: the failur
 
 The previous loop steps are the plan and the test plan. Your job is to confirm they meet `{{REVIEWED_SPEC}}` and did not expand scope.
 
-Build this table in `{{REVISED_PLAN}}`:
+Build this table in the skeleton (`{{SPEC_DIR}}/plan-revised.skeleton.md`), not in a separate pass over the final file:
 
 ```markdown
 ## Spec fidelity
@@ -109,7 +114,7 @@ Mark independent tasks with a parallel group:
 
 Tasks in the same group have no dependency between them and must have disjoint `**Files:**` lists. Tasks not marked run sequentially. The executor dispatches one implementer at a time, so the marker documents safe reordering and which tasks a retry may pick up, not simultaneous execution.
 
-## Required structure of {{REVISED_PLAN}}
+## Required structure of {{REVISED_PLAN}} (assembled incrementally per step 3; never emit the whole file in one response)
 
 ```markdown
 # Revised Plan — <feature>
@@ -173,5 +178,6 @@ Read `skill://writing-plans` before step 1 and apply its file-structure, task-ri
 ## Critical
 
 - The revised plan must be self-contained. Every task must contain everything needed to execute it. No task may require a skill, plugin, or document that is not in this plan or the repository, except the required Go/Ginkgo standards named above; those are mandatory for their tasks and override repository style.
+- Do not write the whole `{{REVISED_PLAN}}` in one tool call or one response. Follow steps 3a-3h; use `bash` for `cat`/`awk`/`sed`/`grep` to concatenate and verify. If a response is about to exceed your output budget, stop after finishing the current piece and continue in the next turn.
 - Do not include full code. Do not include tests beyond `{{PLAN_TESTING}}`.
 - Do not add features. The spec is the ceiling.
